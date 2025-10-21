@@ -1,0 +1,174 @@
+---
+title: "Sync Tag Detection Data Cleaning"
+author: "Jack Elstner"
+date: "1/10/2025"
+output: pdf_document
+
+---
+
+This script reads in raw acoustic detection data from the DMTP 2023 VPS detection database and creates cleaned sync tag detection data for the Storm-Sharks analysis. The resulting cleaned csv file contains sync tag detections within the VPS receiver array from August 1 - September 10, 2023. This script should be run prior to fitting any of the sync tag models. 
+
+load necessary packages
+```{r}
+# load packages
+library(ggplot2)
+library(dplyr)
+library(tidyverse)
+library(here)
+library(lubridate)
+library(reshape2)
+```
+
+data cleaning
+```{r}
+# read in dmtp raw detections
+raw.detections <- read.csv(here("data/raw-data", "dmtp-vps-raw-detections-20231211.csv"))
+
+# remove detections not assigned to a station within the array
+raw.detections <- subset(raw.detections, Station.Name != "")
+
+# read in receiver sync tags
+sync.tags <- read.csv(here("data/clean-data", "receiver-sync-transmitters-20230801-20230910.csv"))
+names(sync.tags)[names(sync.tags) == "Sync_Tag_Transmitter"] <- "Transmitter" # rename Transmitter column
+sync.tags <- sync.tags[, !(names(sync.tags) %in% c("Station", "Receiver"))] # delete other columns
+
+# filter raw detections to only include sync tags
+sync.detections.all <- merge(raw.detections, sync.tags, by = "Transmitter")
+
+# pair down dmtp shark detections to only include relevant info and change column names 
+sync.detections <- data.frame(
+  Date = sync.detections.all$Date.and.Time..UTC.,
+  Receiver = sync.detections.all$Receiver,
+  Transmitter = sync.detections.all$Transmitter,
+  Station.Detected = sync.detections.all$Station.Name,
+  Sync.Tag = sync.detections.all$Sync_Tag_Name,
+  Latitude = sync.detections.all$Latitude,
+  Longitude = sync.detections.all$Longitude
+)
+
+# convert dmtp time stamp to PST
+sync.detections$Date <- as.POSIXct(sync.detections$Date, format="%Y-%m-%d %H:%M:%S", tz = "UTC")
+# Convert the UTC time to PST
+sync.detections$Date <- with_tz(sync.detections$Date, tzone = "America/Los_Angeles")
+
+# rename Date column to make sure its clear Date is in PST
+sync.detections <- sync.detections %>%
+  rename(DatePST = Date)
+
+# Specify the date range and filter to August 2023
+start.date <- as.POSIXct("2023-08-01 00:00:00")
+end.date <- as.POSIXct("2023-09-10 01:00:00")
+
+stormsync <- sync.detections %>%
+  filter(DatePST >= start.date & DatePST <= end.date)
+
+# remove detections recorded at Inshore J and Inshore L (these stations had missing log files from 8/24-10/6)
+stormsync <- subset(stormsync, Station.Detected != "JWS_DMTP_Inshore_J")
+stormsync <- subset(stormsync, Station.Detected != "JWS_DMTP_Inshore_L")
+
+# remove detections of Inshore L Sync Tags (Inshore J was not a Tx)
+stormsync <- subset(stormsync, Sync.Tag != "JWS_DMTP_Inshore_L")
+
+# Del Mar 2 broke off - data gap between 7/23 and 8/25
+# remove detections recorded on station JWS_DelMar_2
+# remove detections of JWS_DelMar_2 sync tag
+stormsync <- subset(stormsync, Sync.Tag != "JWS_DelMar_2")
+stormsync <- subset(stormsync, Station.Detected != "JWS_DelMar_2")
+
+# Step 1: Round the Date column to the nearest hour
+stormsync <- stormsync %>%
+  mutate(hourly_time = floor_date(DatePST, unit = "hour"))
+
+stormsync <- stormsync %>%
+  mutate(
+    sync_numeric = as.numeric(factor(Sync.Tag)),
+    timestep_numeric = as.numeric(factor(hourly_time))
+  )
+
+# Create a lookup table for stations that are sync tags.
+sync_lookup <- stormsync %>%
+  select(Sync.Tag, sync_numeric) %>%
+  distinct() %>%
+  rename(Station.Detected = Sync.Tag)
+
+# Build a station lookup that includes Latitude and Longitude.
+station_lookup <- stormsync %>%
+  select(Station.Detected) %>%
+  distinct() %>%
+  left_join(sync_lookup, by = "Station.Detected") %>%
+  # Use sync_numeric for stations that match a sync tag; otherwise, NA
+  mutate(station_numeric = sync_numeric)
+
+# Identify stations that do NOT match any sync tag (i.e. station_numeric is NA)
+non_sync_indices <- which(is.na(station_lookup$station_numeric))
+num_non_sync <- length(non_sync_indices)
+
+# For these stations, assign dummy numbers starting at 21 (since sync_numeric are 1-20).
+station_lookup$station_numeric[non_sync_indices] <- seq(21, 20 + num_non_sync)
+
+# Keep only Station.Detected and station_numeric.
+station_lookup_merge <- station_lookup %>%
+  select(Station.Detected, station_numeric)
+
+# Now merge this lookup back into the original data frame.
+stormsync.final <- stormsync %>%
+  left_join(station_lookup_merge, by = "Station.Detected")
+
+# Step 2: Identify unique sharks, stations, and time steps
+length(unique(stormsync.final$sync_numeric)) # 20 sync tags
+length(unique(stormsync.final$station_numeric)) # 40 stations
+
+# save cleaned depth data as a csv file
+write.csv(stormsync.final, here("data/clean-data", "storm-sync-tag-detections-clean.csv"), row.names = FALSE)
+```
+
+make an abacus plot and tags detected per hour plot for the sync tag data
+```{r}
+# exclude self detections
+stormsync.no.self.detects <- stormsync %>%
+  filter(Sync.Tag != Station.Detected)
+
+# sync tags abacus plot
+hourly.presence <- stormsync.no.self.detects %>%
+  mutate(hour = floor_date(DatePST, "hour")) %>%
+  distinct(Sync.Tag, hourly_time) %>%
+  mutate(presence = factor(1))  # Convert presence to a factor
+
+hourly.sync.abacus <- ggplot(hourly.presence, aes(x = hourly_time, y = Sync.Tag)) +
+  annotate("rect", xmin = as.POSIXct("2023-08-20 08:00:00"), 
+           xmax = as.POSIXct("2023-08-21 08:00:00"), 
+           ymin = -Inf, ymax = Inf, fill = "gray", alpha = 0.5) +
+  geom_point(aes(fill = presence), color = "black", size = 2) +  # Use fill aesthetic with factor
+  scale_fill_manual(values = c("1" = "black"), guide = FALSE) +
+  labs(title = "a) Hourly Sync Tag Detections by Other Receivers (No Self-Detects)",
+       x = "Date",
+       y = "Sync Tag") +
+  theme_minimal()
+
+# sync tags per hour plot
+sync.per.hour <- hourly.presence %>%
+  group_by(hourly_time) %>%
+  summarize(unique_sync = n_distinct(Sync.Tag))  # Count unique sharks per hour
+
+sync.per.hour.plot <- ggplot(sync.per.hour, aes(x = hourly_time, y = as.integer(unique_sync))) +
+  annotate("rect", xmin = as.POSIXct("2023-08-20 08:00:00"), 
+           xmax = as.POSIXct("2023-08-21 08:00:00"), 
+           ymin = -Inf, ymax = Inf,
+           fill = "gray", alpha = 0.5) +  # Adjust alpha for transparency
+  geom_line() +
+  labs(title = "b) Unique Sync Tags Detected Per Hour in Array",
+       x = "Date",
+       y = "Unique Sync Tags Detected Per Hour") +
+  ylim(0, 20) +
+  theme_minimal() 
+
+
+stormsync.presence.plot <- ggarrange(hourly.sync.abacus, sync.per.hour.plot, 
+                  nrow = 2,
+                  ncol = 1,
+                  align = "hv")
+
+ggsave(here("figures/hourly-sync-tag-detection-plots", "storm-abacus-unique-sync-tags-plot.png"), plot = stormsync.presence.plot, width = 10, height = 6, bg = "white")
+```
+
+In this final cleaned data set, there are 20 total sync tags and 40 total receivers. 

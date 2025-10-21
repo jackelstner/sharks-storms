@@ -1,0 +1,238 @@
+---
+title: "1. Shark Detection Data Cleaning and Exploration"
+author: "Jack Elstner"
+date: "1/7/2025"
+output: pdf_document
+---
+
+This script is the first script that needs to be run for the sharks-storms project. This script reads in raw acoustic detection data from the DMTP 2023 VPS detection database and creates cleaned shark detection data for the Storm-Sharks analysis. The resulting cleaned csv file contains shark acoustic detections within the VPS receiver array from August 1 - September 10, 2023. 
+
+load necessary packages
+```{r}
+# load packages
+library(ggplot2)
+library(ggpubr)
+library(dplyr)
+library(tidyverse)
+library(here)
+library(lubridate)
+library(TropFishR)
+```
+
+**Step 1: Data Cleaning:** read in raw detections, filter to only include tagged sharks, merge in shark tag metadata, re-name data frame columns, correct time formatting, and filter data to time period of interest
+
+```{r}
+raw.detections <- read.csv(here("data/raw-data", "dmtp-vps-raw-detections-20231211.csv")) # read in raw DMTP detections
+
+sharktags.all <- read.csv(here("data/raw-data", "shark-acoustic-tags.csv")) # read in jws acoustic tags
+
+# pair down shark tags data to relevant information
+sharktags <- data.frame(
+  shark = sharktags.all$shark,
+  Transmitter = sharktags.all$Transmitter,
+  Tag.Family = sharktags.all$Tag.family,
+  Tagging.Date = sharktags.all$when_encountered,
+  Tagging.Location = sharktags.all$tag_location,
+  sex = sharktags.all$sex,
+  total.natural.cm = sharktags.all$total.natural
+)
+
+# filter raw detections to only include jws tags
+dmtp.shark.detections.all <- filter(raw.detections, Transmitter %in% sharktags$Transmitter)
+
+# pair down dmtp shark detections to only include relevant info and change column names 
+dmtp.shark.detections <- data.frame(
+  Date = dmtp.shark.detections.all$Date.and.Time..UTC.,
+  Receiver = dmtp.shark.detections.all$Receiver,
+  Transmitter = dmtp.shark.detections.all$Transmitter,
+  Transmitter.Serial = dmtp.shark.detections.all$Transmitter.Serial,
+  Sensor.Value = dmtp.shark.detections.all$Sensor.Value,
+  Sensor.Unit = dmtp.shark.detections.all$Sensor.Unit,
+  Station = dmtp.shark.detections.all$Station.Name,
+  Latitude = dmtp.shark.detections.all$Latitude,
+  Longitude = dmtp.shark.detections.all$Longitude
+)
+
+# merge dmtp.shark.detections with shark tags 
+dmtp.sharks.formatted <- merge(dmtp.shark.detections, sharktags, by = "Transmitter")
+
+# convert dmtp time stamp to PST
+dmtp.sharks.formatted$Date <- as.POSIXct(dmtp.sharks.formatted$Date, format="%Y-%m-%d %H:%M:%S", tz = "UTC")
+dmtp.sharks.formatted$Date <- with_tz(dmtp.sharks.formatted$Date, tzone = "America/Los_Angeles")
+# rename Date column to make sure its clear Date is in PST
+dmtp.sharks.formatted <- dmtp.sharks.formatted %>%
+  rename(DatePST = Date)
+
+# remove detections not assigned to a station within the array
+dmtp.sharks.formatted <- subset(dmtp.sharks.formatted, Station != "")
+
+# filter raw detections to only include data from 8/1/2023 to 9/10/2023
+start.date <- as.POSIXct("2023-08-01 00:00:00")
+end.date <- as.POSIXct("2023-09-10 01:00:00")
+
+storm.sharks.formatted <- dmtp.sharks.formatted %>%
+  filter(DatePST >= start.date & DatePST <= end.date)
+
+# Remove detections recorded at Inshore J and Inshore L (these stations had missing log files from 8/24-10/6)
+storm.sharks.formatted <- subset(storm.sharks.formatted, Station != "JWS_DMTP_Inshore_J")
+storm.sharks.formatted <- subset(storm.sharks.formatted, Station != "JWS_DMTP_Inshore_L")
+
+# remove detections recorded on JWS_DelMar_2 (receiver not on station 7/23 - 8/25)
+storm.sharks.formatted <- subset(storm.sharks.formatted, Station != "JWS_DelMar_2")
+```
+
+**Step 2a:** Visually inspect transmitter depth data (this will allow for identification of potentially shed tags)
+```{r}
+# make a data frame that includes only sharks tagged with depth data
+sharks.depth <- subset(storm.sharks.formatted, Sensor.Unit == "m")
+sharks.depth$Sensor.Value <- as.numeric(sharks.depth$Sensor.Value)*(-1) # make depth negative down
+names(sharks.depth)[names(sharks.depth) == "Sensor.Value"] <- "Depth"
+
+# make a box plot illustrating the depth of individual sharks
+shark.depth.boxplot <- ggplot(sharks.depth, aes(x = shark, y = Depth)) +
+  geom_boxplot(fill = "lightblue", color = "blue") +
+  labs(title = "Raw Depth of Individual Sharks (Including Excluded Tags)",
+       x = "Shark ID",
+       y = "Depth (m)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+
+ggsave(here("figures/shark-detection-data-cleaning", "shark-depth-boxplot.png"), plot = shark.depth.boxplot, width = 10, height = 6, bg = "white")
+
+# make a plot illustrating depth over time for each shark
+shark.depth.time.series <- ggplot(sharks.depth, aes(x = DatePST, y = Depth)) +
+  geom_line() +
+  facet_wrap(~ shark, scales = "free_y") + # Replace SharkID with your shark identifier column
+  theme_minimal() +
+  labs(
+    title = "Raw Depth Time Series for Each Shark (Including Excluded Tags)",
+    x = "Time (PST)",
+    y = "Depth (m)"
+  )
+
+ggsave(here("figures/shark-detection-data-cleaning", "shark-depth-time-series.png"), plot = shark.depth.time.series, width = 10, height = 6, bg = "white")
+
+# 2023-18 is potentially a shed tag
+# 2022-39 also looks suspicious
+# 2023-03 also looks sketch
+# 2023-04 also looks sketch
+
+# calculate how many stations each tag was detected by over the study period`
+station_count <- storm.sharks.formatted %>%
+  group_by(shark) %>% 
+  summarise(Number_of_Stations = n_distinct(Station)) %>% # 
+  arrange(desc(Number_of_Stations))
+
+# Display the resulting table
+print(station_count) 
+# 2022-39, 2023-04, 2023-18, and 2023-03 are all only detected by <6 stations
+# 2022-32 was only detected 3 times in the detections data set, so the fact that 2022-32 was only detected by two stations is unsurprising
+```
+
+**Step 2b:** Visually inspect transmitter acceleration data (this will also allow for identification of shed tags)
+```{r}
+# make a data frame that includes only sharks tagged with acceleration data
+sharks.acc <- subset(storm.sharks.formatted, Sensor.Unit == "m/s²")
+sharks.acc$Sensor.Value <- as.numeric(sharks.acc$Sensor.Value)
+names(sharks.acc)[names(sharks.acc) == "Sensor.Value"] <- "Acceleration"
+
+# make a box plot illustrating the acceleration profiles of individual sharks
+shark.acc.boxplot <- ggplot(sharks.acc, aes(x = shark, y = Acceleration)) +
+  geom_boxplot(fill = "red", color = "red") +
+  labs(title = "Raw Acceleration of Individual Sharks (Including Excluded Tags)",
+       x = "Shark ID",
+       y = "Acceleration (m/s²)") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+
+ggsave(here("figures/shark-detection-data-cleaning", "shark-acceleration-boxplot.png"), plot = shark.acc.boxplot, width = 10, height = 6, bg = "white")
+
+# make a plot illustrating depth over time for each shark
+shark.acc.time.series <- ggplot(sharks.acc, aes(x = DatePST, y = Acceleration)) +
+  geom_line() +
+  facet_wrap(~ shark, scales = "free_y") + # Replace SharkID with your shark identifier column
+  theme_minimal() +
+  labs(
+    title = "Raw Acceleration Time Series for Each Shark (Including Excluded Tags)",
+    x = "Time (PST)",
+    y = "Acceleration (m/s2)"
+  )
+
+ggsave(here("figures/shark-detection-data-cleaning", "shark-acceleration-time-series.png"), plot = shark.acc.time.series, width = 10, height = 6, bg = "white")
+
+# 2023-03 looks potentially shed - this agrees with the depth data
+# 2023-18 looks potentially shed - this agrees with the depth data
+```
+
+Through the analyses and plots above, it was determined that 2022-39, 2023-03, 2023-04, and 2023-18 are all shed tags, which should be excluded from analysis. All of these tags had depth vs. time plots that showed consistent depth readings between 5-7 meters, indicating that the tag is likely resting on the seafloor. Also, all of these tags were detected by 6 stations or less, indicating that the tag is not moving around very much. Additionally, 2023-03 and 2023-18 had acceleration profiles showing little to no movement for most of the study period. Shark 2022-32 was also considered for exclusion because it was only detected 3 times during the study period, but was included because it was active in the array in close proximity to the storm. 
+
+remove excluded tags and save the clean storm sharks data as a new csv file
+```{r}
+# sharks to be excluded
+excluded.tags <- c("2022-39", "2023-03", "2023-04", "2023-18")
+
+# Filter out rows with excluded tag IDs
+storm.shark.detections.clean <- storm.sharks.formatted %>%
+  filter(!shark %in% excluded.tags)
+
+# save cleaned depth data as a csv file
+write.csv(storm.shark.detections.clean, here("data/clean-data", "storm-shark-detections-clean.csv"), row.names = FALSE)
+```
+
+Now, make a summary table that provides information on each shark included in analysis, including Shark ID, Tag Family, Tagging Date, Tagging Location, Sex, Length, and Number of Detections over the course of the study period. Here, we also estimate the age of each shark during the storm based on Von Bertalanffy growth parameter values obtained from Caillet et al. 1985.
+```{r}
+storm.shark.detections.clean <- read.csv(here("data/clean-data", "storm-shark-detections-clean.csv"))
+
+# make a data frame that calculates the total number of detections by SharkID
+detections_by_shark <- storm.shark.detections.clean %>%
+  group_by(shark) %>%
+  summarise(Total_Detections = n())
+
+# extract needed sharktags info
+sharktags.specs <- data.frame(
+  shark = sharktags.all$shark,
+  Tag.Family = sharktags.all$Tag.family,
+  Tagging.Date = sharktags.all$when_encountered,
+  Tagging.Location = sharktags.all$tag_location,
+  sex = sharktags.all$sex,
+  total.natural.cm = sharktags.all$total.natural
+)
+
+sharks.table <- merge(sharktags.specs, detections_by_shark)
+
+sharks.table.unique <- unique(sharks.table)
+min(sharks.table.unique$total.natural.cm) # min length = 182.9 cm
+max(sharks.table.unique$total.natural.cm) # min length = 243.8 cm
+table(sharks.table.unique$sex) # 9 Male; 13 Female
+
+### Von Bertalanffy Age Calculation #####
+# calculate shark age at tagging and age at storm
+# using Caillet et al. 1985 values (obtained in California waters)
+params <- list(Linf = 7637, K = 0.058, t0 = -3.53)
+sharks.table.unique$Tagging.Age <- VBGF(params, L = (sharks.table.unique$total.natural.cm*10)) # multiplied by 10 b/c Von Bert in mm
+# calculate shark age at storm
+sharks.table.unique <- sharks.table.unique %>%
+  mutate(
+    Tagging.Date    = mdy(Tagging.Date),
+    years.since.tag = time_length(
+      interval(Tagging.Date, ymd("2023-08-20")),
+      unit = "year"
+    ),
+    Storm.Age    = Tagging.Age + years.since.tag,
+    years.since.tag = NULL      
+  )
+
+shark.summary.final <- data.frame(
+  SharkID = sharks.table.unique$shark,
+  Tag.Family = sharks.table.unique$Tag.Family,
+  Tagging.Date = sharks.table.unique$Tagging.Date,
+  Tagging.Location = sharks.table.unique$Tagging.Location,
+  Sex = sharks.table.unique$sex,
+  Tagging.Length = sharks.table.unique$total.natural.cm,
+  Tagging.Age = round(sharks.table.unique$Tagging.Age, 1),
+  Storm.Age = round(sharks.table.unique$Storm.Age, 1),
+  Total.Detections = sharks.table.unique$Total_Detections
+)
+
+write.csv(shark.summary.final, here("data/clean-data", "detected-sharks-summary-table.csv"), row.names = FALSE)
+```

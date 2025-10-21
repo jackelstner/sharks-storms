@@ -1,0 +1,333 @@
+---
+title: "Storm Paper Study Site Map"
+author: "Jack Elstner"
+date: "2025-09-02"
+output: pdf_document
+---
+
+load packages
+```{r}
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(here)
+library(ggplot2)
+library(geodata)    
+library(sf)         
+library(geosphere)
+library(scales)
+library(ggspatial)
+```
+
+combine DMTP VPS stations and LJK stations into a common data frame
+```{r}
+# read in cleaned DMTP VPS Data data
+stormsharks <- read.csv(here("data/clean-data", "storm-shark-detections-clean.csv"))
+
+# ensure the number of stations is equal to the number of receivers
+length(unique(stormsharks$Station))
+length(unique(stormsharks$Receiver))
+
+vps.stations <- stormsharks %>%
+  select(Station, Receiver, Latitude, Longitude) %>%
+  distinct() %>%
+  mutate(
+    Model = case_when(
+      str_detect(Receiver, "^VR2W")  ~ "VR2W",
+      str_detect(Receiver, "^VR2Tx") ~ "VR2Tx",
+      TRUE                           ~ "Other"
+    ),
+    Array = "DMTP VPS"   # constant value for all rows
+  )
+
+
+ljk.stations <- stormsharks.cove %>%
+  select(Station, Receiver, Latitude, Longitude) %>%
+  distinct() %>%
+  mutate(
+    Model = case_when(
+      str_detect(Receiver, "^VR2W")  ~ "VR2W",
+      str_detect(Receiver, "^VR2Tx") ~ "VR2Tx",
+      TRUE                           ~ "Other"
+    ),
+    Array = "LJK" 
+  )
+
+final.stations <- bind_rows(vps.stations, ljk.stations)
+```
+
+
+Build San Diego Base Map (for plotting)
+```{r}
+# Download & prep San Diego County boundary
+gadm2_sp <- gadm(country = "USA", level = 2, path = tempdir())
+gadm2_sf <- st_as_sf(gadm2_sp)
+sd_county_sf <- gadm2_sf %>%
+  filter(NAME_1 == "California", NAME_2 == "San Diego")
+
+# define map boundary and dynamic limits once
+sd_county_ll <- st_transform(sd_county_sf, 4326)
+
+lon_min    <- min(final.stations$Longitude) - 0.14
+lon_max    <- max(final.stations$Longitude) + 0.04
+lat_min    <- min(final.stations$Latitude)  - 0.045
+lat_max    <- max(final.stations$Latitude)  + 0.03
+
+lon_breaks <- seq(lon_min + 0.017, lon_max - 0.017, length.out = 2)
+lat_breaks <- seq(lat_min, lat_max, length.out = 4)
+
+# define a ggplot “template” with all the common specs
+SD_base_map <- ggplot() +
+  geom_sf(
+    data  = sd_county_ll,
+    fill  = NA,
+    color = "black",
+    size  = 0.6
+  ) +
+  # scales & breaks
+  scale_x_continuous(
+    limits = c(lon_min, lon_max),
+    breaks = lon_breaks,
+    labels = comma_format()
+  ) +
+  scale_y_continuous(
+    limits = c(lat_min, lat_max),
+    breaks = lat_breaks,
+    labels = comma_format()
+  ) +
+  # north arrow & scale bar
+  annotation_scale(location = "bl", width_hint = 0.4, text_cex = 0.7) +
+  annotation_north_arrow(
+    location    = "tl",
+    which_north = "true",
+    style       = north_arrow_fancy_orienteering(
+      text_size  = 8,
+      line_width = 1
+    )
+  ) +
+  # labels
+  labs(
+    x     = "Longitude",
+    y     = "Latitude",
+    color = "Behavioral State"
+  ) +
+  # theme
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid       = element_blank(),
+    panel.border     = element_rect(color = "black", fill = NA, size = 1),
+    axis.ticks       = element_line(color = "black"),
+    axis.text        = element_text(color = "black", size = 10),
+    axis.title       = element_text(size = 12),
+    legend.title     = element_text(size = 11),
+    legend.text      = element_text(size = 9),
+    legend.key.size  = unit(0.8, "lines"),
+    legend.background= element_rect(fill = "white", color = NA),
+    plot.margin      = margin(5, 5, 5, 5)
+  )
+
+SD_base_map
+```
+
+San Diego Map
+```{r}
+# add stations as points
+SD.map <- SD_base_map +
+  geom_point(
+    data = final.stations,
+    aes(x = Longitude, y = Latitude),
+    size = 1
+  ) +
+  labs(color = "Array", shape = "Receiver Model")
+
+SD.map
+```
+
+Build Torrey Pines Base Map
+```{r}
+lon_min    <- min(vps.stations$Longitude) - 0.02
+lon_max    <- max(vps.stations$Longitude) + 0.02
+lat_min    <- min(vps.stations$Latitude)  - 0.005
+lat_max    <- max(vps.stations$Latitude)  + 0.005
+
+lon_breaks <- seq(lon_min + 0.017, lon_max - 0.017, length.out = 2)
+lat_breaks <- seq(lat_min, lat_max, length.out = 4)
+
+# define a ggplot “template” with all the common specs
+Torrey_base_map <- ggplot() +
+  geom_sf(
+    data  = sd_county_ll,
+    fill  = NA,
+    color = "black",
+    size  = 0.6
+  ) +
+  # scales & breaks
+  scale_x_continuous(
+    limits = c(lon_min, lon_max),
+    breaks = lon_breaks,
+    labels = comma_format()
+  ) +
+  scale_y_continuous(
+    limits = c(lat_min, lat_max),
+    breaks = lat_breaks,
+    labels = comma_format()
+  ) +
+
+  # labels
+  labs(
+    x     = "Longitude",
+    y     = "Latitude",
+    color = "Behavioral State"
+  ) +
+  # theme
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid       = element_blank(),
+    panel.border     = element_rect(color = "black", fill = NA, size = 1),
+    axis.ticks       = element_line(color = "black"),
+    axis.text        = element_text(color = "black", size = 10),
+    axis.title       = element_text(size = 12),
+    legend.title     = element_text(size = 11),
+    legend.text      = element_text(size = 9),
+    legend.key.size  = unit(0.8, "lines"),
+    legend.background= element_rect(fill = "white", color = NA),
+    plot.margin      = margin(5, 5, 5, 5)
+  )
+
+Torrey_base_map
+```
+
+Torrey Map
+```{r}
+Torrey.map <- Torrey_base_map +
+  # 1) all receivers as black dots
+  geom_point(
+    data = vps.stations,
+    aes(x = Longitude, y = Latitude),
+    color = "black",
+    size  = 1
+  ) +
+  # 2) thin red circle ONLY around VR2Tx
+  geom_point(
+    data = vps.stations %>% filter(Model == "VR2Tx"),
+    aes(x = Longitude, y = Latitude),
+    shape  = 1,      # open circle
+    color  = "red",
+    size   = 3,
+    stroke = 0.5
+  )
+
+Torrey.map
+```
+
+make map with inset
+```{r}
+library(patchwork)
+
+# Optional: Remove axes/legends from the inset to keep it clean
+inset_cleaned <- Torrey.map +
+  theme_void() +
+  theme(
+    panel.border    = element_rect(color = "black", fill = NA, size = 0.8),
+    legend.position = "none"
+  )
+
+composed_map <- SD.map +
+  inset_element(
+    inset_cleaned,
+    left     = -0.175,   # tweak these for perfect placement
+    bottom   = 0.17,
+    right    = 0.935,
+    top      = 0.79,
+    align_to = "plot",  # can also be "panel" or "full"
+    clip     = TRUE
+  )
+
+
+ggsave(
+  here("figures", "study-site-map.png"),
+  plot   = composed_map,
+  width  = 10,
+  height = 6,
+  bg     = "white"
+)
+
+```
+
+california map
+```{r}
+# --- 1) Get state-level polygons (no county seams) ---
+usa_state <- gadm(country = "USA", level = 1, path = tempdir()) %>% st_as_sf()
+mex_state <- gadm(country = "MEX", level = 1, path = tempdir()) %>% st_as_sf()
+
+ca <- usa_state %>%
+  filter(NAME_1 == "California") %>%
+  st_make_valid()
+
+baja <- mex_state %>%
+  filter(NAME_1 == "Baja California") %>%
+  st_make_valid()
+
+# Merge both to get continuous coast (will show the border line)
+land_bight <- bind_rows(ca, baja) %>%
+  st_make_valid() %>%
+  st_transform(4326)
+
+# --- 2) Bounding box for the Southern California Bight ---
+lon_min <- -122.2
+lon_max <- -115.0
+lat_min <-  32.4   # slightly south of border (~32.53°) so it’s visible
+lat_max <-  34.9
+
+bight_bbox <- st_bbox(c(xmin = lon_min, ymin = lat_min, xmax = lon_max, ymax = lat_max), crs = st_crs(4326))
+land_bight_crop <- st_crop(land_bight, bight_bbox)
+
+# --- 3) Optionally, extract the actual border line for emphasis ---
+border_line <- st_intersection(ca, baja) %>% st_union()  # shared boundary
+# If that fails due to topology differences:
+# border_line <- st_union(st_boundary(ca), st_boundary(baja))
+
+# --- 4) Plot continuous coast with border ----
+lon_breaks <- pretty(c(lon_min, lon_max), n = 4)
+lat_breaks <- pretty(c(lat_min, lat_max), n = 4)
+
+SCB_map <- ggplot() +
+  geom_sf(data = land_bight_crop, fill = "grey95", color = "black", linewidth = 0.5) +
+  geom_sf(data = border_line, color = "red3", linewidth = 0.8, linetype = "dashed") +
+  scale_x_continuous(limits = c(lon_min, lon_max), breaks = lon_breaks, labels = comma_format()) +
+  scale_y_continuous(limits = c(lat_min, lat_max), breaks = lat_breaks, labels = comma_format()) +
+  annotation_scale(location = "bl", width_hint = 0.35, text_cex = 0.7) +
+  annotation_north_arrow(
+    location = "tl",
+    which_north = "true",
+    style = north_arrow_fancy_orienteering(text_size = 8, line_width = 1)
+  ) +
+  labs(x = "Longitude", y = "Latitude", color = "Behavioral State") +
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid        = element_blank(),
+    panel.border      = element_rect(color = "black", fill = NA, linewidth = 1),
+    axis.ticks        = element_line(color = "black"),
+    axis.text         = element_text(color = "black", size = 10),
+    axis.title        = element_text(size = 12),
+    legend.title      = element_text(size = 11),
+    legend.text       = element_text(size = 9),
+    legend.key.size   = unit(0.8, "lines"),
+    legend.background = element_rect(fill = "white", color = NA),
+    plot.margin       = margin(5, 5, 5, 5)
+  )
+
+SCB_map
+
+ggsave(
+  here("figures", "SCB-map.png"),
+  plot   = SCB_map,
+  width  = 12,
+  height = 5,
+  bg     = "white"
+)
+
+```
+
+
+

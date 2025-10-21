@@ -1,0 +1,551 @@
+---
+title: "Shark State Space Model v9"
+author: "Jack Elstner"
+date: "2025-08-21"
+output: pdf_document
+---
+
+load packages
+```{r}
+library(nimble)
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(here)
+library(ggridges)
+library(stringr)
+library(forcats)
+library(coda)
+```
+
+**Step 1 - Prepare Shark Detections Data and Covariate Data**
+```{r}
+# Step 1: Read in formatted DMTP JWS detections
+stormsharks <- read.csv(here("data/clean-data", "storm-shark-detections-clean.csv"))
+stormsharks$DatePST <- as.POSIXct(stormsharks$DatePST, format="%Y-%m-%d %H:%M:%S")
+
+# Step 2: Round the Date column to the nearest hour
+stormsharks <- stormsharks %>%
+  mutate(hourly_time = floor_date(DatePST, unit = "hour"))
+
+# Convert the shark and station columns to factors and then to numeric
+stormsharks <- stormsharks %>%
+  mutate(
+    shark_numeric = as.numeric(factor(shark)),
+    station_numeric = as.numeric(factor(Station)),
+    timestep_numeric = as.numeric(factor(hourly_time))
+  )
+
+# Step 3: Identify unique sharks, stations, and time steps
+unique_sharks <- unique(stormsharks$shark_numeric)
+unique_stations <- unique(stormsharks$station_numeric)
+unique_timesteps <- sort(unique(stormsharks$timestep_numeric))
+
+# Step 4: Create an empty 3D array for presence/absence
+n_sharks <- length(unique_sharks)
+n_hydrophones <- length(unique_stations)
+time_steps <- length(unique_timesteps)
+
+detections <- array(0, dim = c(n_sharks, n_hydrophones, time_steps),
+                    dimnames = list(unique_sharks, unique_stations, unique_timesteps))
+
+# Fill the matrix with presence/absence data
+for (i in 1:nrow(stormsharks)) {
+  # Get numeric indices for shark, station, and timestep
+  shark_idx <- stormsharks$shark_numeric[i]
+  station_idx <- stormsharks$station_numeric[i]
+  timestep_idx <- stormsharks$timestep_numeric[i]
+  
+  # Ensure valid indices before assignment
+  if (!is.na(shark_idx) && !is.na(station_idx) && !is.na(timestep_idx)) {
+    detections[shark_idx, station_idx, timestep_idx] <- 1
+  }
+}
+
+# Read in environmental covariate data
+covariates <- read.csv("data/clean-data/hourly-covariates-01August-10September-clean.csv")
+
+# Merge in shark age data
+shark.summary <- read.csv(here("data/clean-data", "detected-sharks-summary-table.csv"))
+age.dat <- data.frame(
+  shark = shark.summary$SharkID,
+  Age = shark.summary$Storm.Age
+)
+stormsharks <- merge(stormsharks, age.dat, by = "shark")
+
+# 1. extract one age per shark, in the same order as shark_numeric
+age_by_shark <- stormsharks %>%
+  distinct(shark_numeric, Age) %>% 
+  arrange(shark_numeric) %>% 
+  pull(Age)
+
+# Initialize shark positions matrix and set initial states using detections recorded in the first time step
+shark_positions <- matrix(0, nrow = n_sharks, ncol = time_steps)
+shark_positions[, 1] <- as.numeric(rowSums(detections[,,1]) > 0)
+shark_positions_full <- shark_positions
+shark_positions_full[, 2:time_steps] <- NA
+```
+
+**Step 2 - Build Sinusoidal Covariates For Hourly Time**
+```{r}
+# find the very first floored timestamp
+t0 <- min(stormsharks$hourly_time, na.rm = TRUE)
+
+# build the vector of exact hourly stamps
+hourly_seq <- t0 + seq(0, time_steps - 1) * 3600   # 3600 s = 1 hour
+
+# pull out the 0–23 hour for each
+hours0_23 <- as.integer(format(hourly_seq, "%H"))
+
+# build sin/cos
+omega  <- 2 * pi / 24
+sin_hr <- sin(omega * hours0_23)
+cos_hr <- cos(omega * hours0_23)
+
+# sanity check
+stopifnot(length(sin_hr) == time_steps,
+          length(cos_hr) == time_steps)
+```
+
+**Step 3 - Read in results from sync-tag-model4 and calculate mean and sd for parameter estimates of b_wind, b_waves, b_noise, and b_tilt. These will be used to inform the observation model and understand how detection probability changes in time.**
+```{r}
+# Load model output
+sync4 <- readRDS("results/sync-sim4/sync4-model-comparison/model17-niter10000-chains3")
+
+# Combine MCMC samples from both chains
+samples_matrix <- do.call(rbind, sync4$samples)
+
+# Extract slope parameters (assuming they start with "b_")
+slope_samples <- samples_matrix[, grep("^b_", colnames(samples_matrix), value = TRUE)]
+
+# turn matrix into data frame
+slope_samples_df <- data.frame(slope_samples)
+
+# extract slope parameters to incorporate into state space model
+b_noise_sync_mu <- mean(slope_samples_df$b_noise)
+b_noise_sync_sigma <- sd(slope_samples_df$b_noise)
+
+b_tilt_sync_mu <- mean(slope_samples_df$b_tilt)
+b_tilt_sync_sigma <- sd(slope_samples_df$b_tilt)
+
+b_wind_sync_mu <- mean(slope_samples_df$b_wind)
+b_wind_sync_sigma <- sd(slope_samples_df$b_wind)
+
+b_waves_sync_mu <- mean(slope_samples_df$b_waves)
+b_waves_sync_sigma <- sd(slope_samples_df$b_waves)
+
+b_sharks_sync_mu <- mean(slope_samples_df$b_sharks)
+b_sharks_sync_sigma <- sd(slope_samples_df$b_sharks)
+```
+
+**Step 4 - Fit Model - this includes LPL Salinity and Turbidity**
+```{r}
+# prepare data for NIMBLE
+nim_data <- list(
+  detections = detections,
+  wind       = as.vector(scale(covariates$PeakWind_m.s)),
+  waves      = as.vector(scale(covariates$SigWaveHeight_DM_m)),
+  pressure   = as.vector(scale(covariates$Barometric_hPa)),
+  temp       = as.vector(scale(covariates$SST_C)),
+  salinity   = as.vector(scale(covariates$Salinity_PSU_LPL)),
+  turbidity  = as.vector(scale(covariates$Turbidity_FNU)),
+  noise      = as.vector(scale(covariates$AmbientNoise_mV)),
+  tilt       = as.vector(scale(covariates$Tilt_deg)),
+  sharks     = as.vector(scale(covariates$Sharks_Detected)),
+  sin_hr     = sin_hr,
+  cos_hr     = cos_hr
+)
+
+# model code with cyclic hour + shark random intercept
+code <- nimbleCode({
+  # Detection intercepts
+  for (h in 1:n_hydrophones) {
+    detection_prob[h]            ~ dbeta(1, 1)
+    logit_detection_intercept[h] <- logit(detection_prob[h])
+  }
+
+  # Shark-level random intercept hyperpriors
+  mu_shark  ~ dnorm(0, sd = 2)
+  tau_shark ~ dgamma(1, 1)
+  for (s in 1:n_sharks) {
+    b_shark[s] ~ dnorm(mu_shark, tau = tau_shark)
+  }
+
+  # Cyclic spline (fixed)
+  leave_coef_sin ~ dnorm(0, sd = 2)
+  leave_coef_cos ~ dnorm(0, sd = 2)
+
+  # Environmental fixed effects
+  leave_coef_wind       ~ dnorm(0, sd = 2)
+  leave_coef_waves      ~ dnorm(0, sd = 2)
+  leave_coef_pressure   ~ dnorm(0, sd = 2)
+  leave_coef_temp       ~ dnorm(0, sd = 2)
+  leave_coef_salinity   ~ dnorm(0, sd = 2)
+  leave_coef_turbidity  ~ dnorm(0, sd = 2)
+
+  # Return intercept
+  return_intercept ~ dnorm(0, sd = 2)
+
+  # Detection covariate slopes (informative)
+  b_wind_detect  ~ dnorm(b_wind_sync_mu,  sd = b_wind_sync_sigma)
+  b_waves_detect ~ dnorm(b_waves_sync_mu, sd = b_waves_sync_sigma)
+  b_noise_detect ~ dnorm(b_noise_sync_mu, sd = b_noise_sync_sigma)
+  b_tilt_detect  ~ dnorm(b_tilt_sync_mu,  sd = b_tilt_sync_sigma)
+  b_sharks_detect~ dnorm(b_sharks_sync_mu,  sd = b_sharks_sync_sigma)
+
+  # Likelihood
+  for (sh in 1:n_sharks) {
+    for (t in 2:n_timesteps) {
+      # Leave/stay linear predictor
+      logit_leave_prob[sh, t] <-
+         b_shark[sh] +
+         leave_coef_sin  * sin_hr[t] +
+         leave_coef_cos  * cos_hr[t] +
+         leave_coef_wind     * wind[t] +
+         leave_coef_waves    * waves[t] +
+         leave_coef_pressure * pressure[t] +
+         leave_coef_temp     * temp[t] +
+         leave_coef_salinity * salinity[t] +
+         leave_coef_turbidity * turbidity[t]
+      
+      leave_prob[sh, t] <- ilogit(logit_leave_prob[sh, t])
+      stay_prob[sh,  t] <- ilogit(-logit_leave_prob[sh, t])
+
+      # Return/gone
+      return_prob[sh, t] <- ilogit(return_intercept)
+      gone_prob[sh,   t] <- ilogit(-return_intercept)
+
+      # Latent state transition
+      shark_positions[sh, t] ~ dbern(
+        shark_positions[sh, t-1] * stay_prob[sh, t] +
+        (1 - shark_positions[sh, t-1]) * return_prob[sh, t]
+      )
+
+      # Observation
+      for (h in 1:n_hydrophones) {
+        logit_p_detect[sh, h, t] <-
+          logit_detection_intercept[h] +
+          b_wind_detect  * wind[t] +
+          b_waves_detect * waves[t] +
+          b_noise_detect * noise[t] +
+          b_tilt_detect  * tilt[t] +
+          b_sharks_detect * sharks[t]
+        p_detect[sh, h, t] <- ilogit(logit_p_detect[sh, h, t])
+        detections[sh, h, t] ~ dbern(shark_positions[sh, t] * p_detect[sh, h, t])
+      }
+    }
+  }
+})
+
+
+# constants
+constants <- list(
+  n_sharks          = n_sharks,
+  n_hydrophones     = n_hydrophones,
+  n_timesteps       = time_steps,
+  b_noise_sync_mu   = b_noise_sync_mu,
+  b_noise_sync_sigma= b_noise_sync_sigma,
+  b_tilt_sync_mu    = b_tilt_sync_mu,
+  b_tilt_sync_sigma = b_tilt_sync_sigma,
+  b_wind_sync_mu    = b_wind_sync_mu,
+  b_wind_sync_sigma = b_wind_sync_sigma,
+  b_waves_sync_mu   = b_waves_sync_mu,
+  b_waves_sync_sigma= b_waves_sync_sigma,
+  b_sharks_sync_mu   = b_sharks_sync_mu,
+  b_sharks_sync_sigma= b_sharks_sync_sigma
+)
+
+# Initial values
+inits <- list(
+  shark_positions   = shark_positions,
+  detection_prob    = rep(0.05, n_hydrophones),
+  leave_coef_wind   = 0,
+  leave_coef_waves  = 0,
+  leave_coef_pressure = 0,
+  leave_coef_temp   = 0,
+  leave_coef_salinity = 0, 
+  leave_coef_turbidity = 0,
+  return_intercept  = 0,
+  b_wind_detect     = constants$b_wind_sync_mu,
+  b_waves_detect    = constants$b_waves_sync_mu,
+  b_noise_detect    = constants$b_noise_sync_mu,
+  b_tilt_detect     = constants$b_tilt_sync_mu,
+  b_sharks_detect   = constants$b_sharks_sync_mu,
+  mu_shark          = 0,
+  tau_shark         = 1,
+  b_shark           = rep(0, n_sharks),
+  leave_coef_sin    = 0,
+  leave_coef_cos    = 0
+)
+
+mcmc.out <- nimbleMCMC(
+  code       = code,
+  constants  = constants,
+  data       = nim_data,
+  inits      = inits,
+  monitors   = c(
+    
+    # fixed effects
+      "leave_coef_sin", "leave_coef_cos",
+      "leave_coef_wind","leave_coef_waves",
+      "leave_coef_pressure","leave_coef_temp",
+      "leave_coef_salinity","leave_coef_turbidity",
+      "return_intercept",
+    
+    # random‐effects hyperparameters
+    "mu_shark","tau_shark",
+    
+    # individual shark intercepts
+    paste0("b_shark[", seq_len(n_sharks), "]")
+  ),
+  niter            = 10000,
+  nburnin          = 1000,
+  thin             = 10,
+  nchains          = 3,
+  WAIC             = TRUE,
+  summary          = TRUE,
+  samplesAsCodaMCMC= TRUE
+)
+
+# save results
+saveRDS(mcmc.out, file = "results/state-space9/state-space9-niter10000-nburn1000-thin10-chains3-no-common-intercept-salinity-turbidity-added.rds")
+
+```
+
+**Step 5- Verify Convergence through R_hat and Trace Plots**
+-all r_hat < 1.01
+```{r}
+# read in best fit model
+mcmc.out <- readRDS("results/state-space9/state-space9-niter10000-nburn1000-thin10-chains3-no-common-intercept-salinity-turbidity-added.rds")
+
+# 2) Convert to coda::mcmc.list regardless of how nimble stored it
+to_mcmc_list <- function(samples) {
+  if (inherits(samples, "mcmc.list")) return(samples)
+  if (inherits(samples, "mcmc"))     return(mcmc.list(samples))
+  if (is.list(samples))              return(mcmc.list(lapply(samples, mcmc)))
+  if (is.matrix(samples))            return(mcmc.list(mcmc(samples)))
+  stop("Unrecognized samples structure in m17$samples.")
+}
+
+mcmc_list <- to_mcmc_list(mcmc.out$samples)
+
+# calculat Gelman–Rubin diagnostics (R-hat) for each parameter
+gr <- gelman.diag(mcmc_list, autoburnin = FALSE)  # you already burned in during sampling
+
+rhat_df <- data.frame(
+  parameter  = rownames(gr$psrf),
+  rhat       = gr$psrf[, 1],
+  rhat_upper = gr$psrf[, 2],
+  row.names  = NULL
+)
+
+
+# Output folder
+out_dir <- "figures/traceplots-ssm-v9"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+
+# Get parameter names
+params <- colnames(mcmc_list[[1]])
+
+# Make safe filenames (replace [ , ] with _)
+sanitize <- function(x) gsub("[^A-Za-z0-9._-]+", "_", x)
+
+# Loop over parameters and save one PNG per parameter
+for (p in params) {
+  sel <- mcmc_list[, p, drop = FALSE]  # keep as mcmc.list
+  file_path <- file.path(out_dir, paste0("trace_", sanitize(p), ".png"))
+  
+  png(file_path, width = 1600, height = 1000, res = 150)
+  par(mar = c(4, 4, 2, 1))
+  traceplot(sel, main = p, xlab = "Iteration", ylab = "Value")
+  dev.off()
+}
+
+```
+
+**Step 6 - Leave Coefficients Effect Size Plot**
+```{r}
+# 1) Read in your fitted model
+mcmc.out <- readRDS("results/state-space9/state-space9-niter10000-nburn1000-thin10-chains3-no-common-intercept-salinity-turbidity-added.rds")
+
+# 2) Combine MCMC samples from both chains
+samples_matrix <- do.call(rbind, mcmc.out$samples)
+
+# 3) Keep only the four leave coefficients of interest
+keep <- c("leave_coef_wind", "leave_coef_waves", "leave_coef_pressure", "leave_coef_temp", "leave_coef_salinity", "leave_coef_turbidity")
+leave_samples <- samples_matrix[, keep]
+
+# 4) Math-label mapping (as *character* strings to be parsed later)
+covariate_labels <- c(
+  leave_coef_wind     = "beta[wind]",
+  leave_coef_waves    = "beta[waves]",
+  leave_coef_pressure = "beta[baro]",
+  leave_coef_temp     = "beta[sst]",
+  leave_coef_salinity = "beta[sal]",
+  leave_coef_turbidity = "beta[turb]"
+)
+
+# 5) Pivot to long format and reorder by mean effect size
+leave_long <- as.data.frame(leave_samples) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to  = "Parameter_raw",
+    values_to = "Estimate"
+  ) %>%
+  group_by(Parameter_raw) %>%
+  mutate(Mean_Effect = mean(Estimate)) %>%
+  ungroup() %>%
+  mutate(
+    Parameter_raw = fct_reorder(Parameter_raw, Mean_Effect, .desc = TRUE)
+  )
+
+# 6) Define fill colors for positive vs negative
+colors <- c("Negative" = "#F6C6AD", "Positive" = "#83CBEB")
+
+# 7) Plot (use raw names for y, then label with parsed math)
+leave.effect.size <- ggplot(
+  leave_long,
+  aes(x = Estimate, y = Parameter_raw, fill = after_stat(x) > 0)
+) +
+  geom_density_ridges_gradient(
+    scale = 1,
+    alpha = 0.7,
+    color = "black",
+    aes(fill = factor(after_stat(x) > 0, levels = c(FALSE, TRUE),
+                      labels = c("Negative", "Positive")))
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  scale_fill_manual(values = colors) +
+  scale_y_discrete(labels = function(x) parse(text = covariate_labels[x])) +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "none") +
+  labs(
+    x     = "Posterior Estimate",
+    y     = "Regression Parameter",
+    title = "b)"
+  )
+
+ggsave(here("figures", "SSM-v9-leave-effect-size-plot-sal-turb.png"), plot = leave.effect.size, width = 10, height = 6, bg = "white")
+```
+
+**Step 7: Plot of Estimated Probability of Leaving through Time**
+```{r}
+# 1) Load fitted model output --------------------------------------------------
+mcmc.out <- readRDS("results/state-space9/state-space9-niter10000-nburn1000-thin10-chains3-no-common-intercept-salinity-turbidity-added.rds")
+samples_matrix <- do.call(rbind, mcmc.out$samples)
+
+# 2) Extract parameter samples -------------------------------------------------
+beta_sin   <- samples_matrix[, "leave_coef_sin"]
+beta_cos   <- samples_matrix[, "leave_coef_cos"]
+beta_wind  <- samples_matrix[, "leave_coef_wind"]
+beta_waves <- samples_matrix[, "leave_coef_waves"]
+beta_press <- samples_matrix[, "leave_coef_pressure"]
+beta_temp  <- samples_matrix[, "leave_coef_temp"]
+beta_sal   <- samples_matrix[, "leave_coef_salinity"]
+beta_turb  <- samples_matrix[, "leave_coef_turbidity"]
+
+b_shark <- samples_matrix[, grep("^b_shark\\[", colnames(samples_matrix))]
+
+# 3) Build covariate design matrix --------------------------------------------
+X <- cbind(
+  sin  = sin_hr,
+  cos  = cos_hr,
+  wind = nim_data$wind,
+  waves= nim_data$waves,
+  press= nim_data$pressure,
+  temp = nim_data$temp,
+  sal  = nim_data$salinity,
+  turb = nim_data$turbidity
+)
+
+ilogit <- function(x) 1 / (1 + exp(-x))
+
+# 4) Posterior predictions -----------------------------------------------------
+ndraws   <- 1000
+draw_ids <- sample(seq_len(nrow(samples_matrix)), ndraws)
+
+leave_preds <- matrix(NA, nrow = ndraws, ncol = nrow(X))
+for (i in seq_along(draw_ids)) {
+  d <- draw_ids[i]
+  for (t in 1:nrow(X)) {
+    logit_val <- mean(b_shark[d, ]) +
+      beta_sin[d]   * X[t,"sin"]   +
+      beta_cos[d]   * X[t,"cos"]   +
+      beta_wind[d]  * X[t,"wind"]  +
+      beta_waves[d] * X[t,"waves"] +
+      beta_press[d] * X[t,"press"] +
+      beta_temp[d]  * X[t,"temp"]  +
+      beta_sal[d]  * X[t,"sal"]    +
+      beta_turb[d]  * X[t,"turb"]
+    leave_preds[i,t] <- ilogit(logit_val)
+  }
+}
+
+# 5) Summarize posterior draws -------------------------------------------------
+# Make hourly sequence from 2023-08-01 to 2023-09-10
+time_seq <- seq(
+  from = as.POSIXct("2023-08-01 00:00:00"),
+  to   = as.POSIXct("2023-09-10 00:00:00"),
+  by   = "hour"
+)
+
+# Ensure length matches nrow(X)
+stopifnot(length(time_seq) == nrow(X))
+
+leave_summary <- data.frame(
+  datetime = time_seq,
+  median   = apply(leave_preds, 2, median),
+  l95      = apply(leave_preds, 2, quantile, 0.025),
+  u95      = apply(leave_preds, 2, quantile, 0.975)
+)
+
+# 6) Plot ----------------------------------------------------------------------
+leave.prob.plot <- ggplot(leave_summary, aes(x = datetime, y = median)) +
+geom_rect(
+  inherit.aes = FALSE,
+  aes(),  # empty mapping
+  xmin = as.POSIXct("2023-08-20 08:00:00"),
+  xmax = as.POSIXct("2023-08-21 08:00:00"),
+  ymin = -Inf, ymax = Inf,
+  fill = "lightgray", alpha = 0.5
+) +
+  geom_line(color = "black") +
+  geom_ribbon(aes(ymin = l95, ymax = u95), alpha = 0.5, fill = "gray") +
+  labs(
+    x = "Date", 
+    y = "Probibility of Emigration",
+    title = "a)"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),       # remove gridlines
+    panel.border = element_blank(),     # remove default border
+    axis.line = element_line(color = "black", linewidth = 0.6), # add black axes
+    axis.ticks = element_line(color = "black")                  # black ticks
+  ) +
+  scale_x_datetime(
+    date_breaks = "7 day",      
+    date_labels = "%b %d",      
+    expand = c(0, 0)
+  )
+
+
+ggsave(here("figures", "SSM-v9-leave-prob-plot.sal.turb.included.png"), plot = leave.prob.plot, width = 10, height = 6, bg = "white")
+
+
+ssm.plot <- ggarrange(leave.prob.plot, leave.effect.size, nrow = 2, ncol = 1)
+ssm.plot
+ggsave(here("figures", "SSM-v9-summary-sal-turb.png"), plot = ssm.plot, width = 10, height = 8, bg = "white")
+
+# Posterior mean baseline across time + sharks
+mean(leave_preds)  
+quantile(leave_preds, c(0.025, 0.5, 0.975))
+
+mean(leave_summary$median)
+mean(leave_summary$l95)
+mean(leave_summary$u95)
+
+(max(leave_summary$median))/(median(leave_summary$median))
+```
+

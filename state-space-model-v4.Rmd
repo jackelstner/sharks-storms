@@ -1,0 +1,362 @@
+---
+title: "Shark State Space Model v4"
+output: html_notebook
+---
+
+this model run is just to test and make sure the leave_intercept and return_intercepts are causing the observed differences in leave/return prob effect sizes
+
+load packages
+```{r}
+library(nimble)
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(here)
+library(ggridges)
+library(stringr)
+library(forcats)
+```
+
+**Step 1 - Prepare Shark Detections Data and Covariate Data**
+```{r}
+# Step 1: Read in formatted DMTP JWS detections
+stormsharks <- read.csv(here("data/clean-data", "storm-shark-detections-clean.csv"))
+stormsharks$DatePST <- as.POSIXct(stormsharks$DatePST, format="%Y-%m-%d %H:%M:%S")
+
+# Step 2: Round the Date column to the nearest hour
+stormsharks <- stormsharks %>%
+  mutate(hourly_time = floor_date(DatePST, unit = "hour"))
+
+# Convert the shark and station columns to factors and then to numeric
+stormsharks <- stormsharks %>%
+  mutate(
+    shark_numeric = as.numeric(factor(shark)),
+    station_numeric = as.numeric(factor(Station)),
+    timestep_numeric = as.numeric(factor(hourly_time))
+  )
+
+# Step 3: Identify unique sharks, stations, and time steps
+unique_sharks <- unique(stormsharks$shark_numeric)
+unique_stations <- unique(stormsharks$station_numeric)
+unique_timesteps <- sort(unique(stormsharks$timestep_numeric))
+
+# Step 4: Create an empty 3D array for presence/absence
+n_sharks <- length(unique_sharks)
+n_hydrophones <- length(unique_stations)
+time_steps <- length(unique_timesteps)
+
+detections <- array(0, dim = c(n_sharks, n_hydrophones, time_steps),
+                    dimnames = list(unique_sharks, unique_stations, unique_timesteps))
+
+# Fill the matrix with presence/absence data
+for (i in 1:nrow(stormsharks)) {
+  # Get numeric indices for shark, station, and timestep
+  shark_idx <- stormsharks$shark_numeric[i]
+  station_idx <- stormsharks$station_numeric[i]
+  timestep_idx <- stormsharks$timestep_numeric[i]
+  
+  # Ensure valid indices before assignment
+  if (!is.na(shark_idx) && !is.na(station_idx) && !is.na(timestep_idx)) {
+    detections[shark_idx, station_idx, timestep_idx] <- 1
+  }
+}
+
+# Read in covariate data
+covariates <- read.csv("data/clean-data/hourly-covariates-01August-10September-clean.csv")
+
+# Initialize shark positions matrix and set initial states using detections recorded in the first time step
+shark_positions <- matrix(0, nrow = n_sharks, ncol = time_steps)
+shark_positions[, 1] <- as.numeric(rowSums(detections[,,1]) > 0)
+shark_positions_full <- shark_positions
+shark_positions_full[, 2:time_steps] <- NA
+```
+
+**Step 2 - Read in results from sync-tag-model4 and calculate mean and sd for parameter estimates of b_wind, b_waves, b_noise, and b_tilt. These will be used to inform the observation model and understand how detection probability changes in time.**
+```{r}
+# Load model output
+sync4 <- readRDS("results/sync-sim4/sync4-model-comparison/model16-niter50000-chains3")
+
+# Combine MCMC samples from both chains
+samples_matrix <- do.call(rbind, sync4$samples)
+
+# Extract slope parameters (assuming they start with "b_")
+slope_samples <- samples_matrix[, grep("^b_", colnames(samples_matrix), value = TRUE)]
+
+# turn matrix into data frame
+slope_samples_df <- data.frame(slope_samples)
+
+# extract slope parameters to incorporate into state space model
+b_noise_sync_mu <- mean(slope_samples_df$b_noise)
+b_noise_sync_sigma <- sd(slope_samples_df$b_noise)
+
+b_tilt_sync_mu <- mean(slope_samples_df$b_tilt)
+b_tilt_sync_sigma <- sd(slope_samples_df$b_tilt)
+
+b_wind_sync_mu <- mean(slope_samples_df$b_wind)
+b_wind_sync_sigma <- sd(slope_samples_df$b_wind)
+
+b_waves_sync_mu <- mean(slope_samples_df$b_waves)
+b_waves_sync_sigma <- sd(slope_samples_df$b_waves)
+```
+
+**Step 3 - Run Model**
+```{r}
+# prepare data for NIMBLE
+nim_data <- list(
+  detections = detections,
+  wind = as.vector(scale(covariates$PeakWind_m.s)),
+  waves = as.vector(scale(covariates$SigWaveHeight_DM_m)),
+  pressure = as.vector(scale(covariates$Barometric_hPa)),
+  temp = as.vector(scale(covariates$SST_C)),
+  salinity = as.vector(scale(covariates$Salinity_PSS)),
+  turbidity = as.vector(scale(covariates$Turbidity_FNU)),
+  noise = as.vector(scale(covariates$AmbientNoise_mV)),
+  tilt = as.vector(scale(covariates$Tilt_deg))
+)
+
+# Define NIMBLE model
+code <- nimbleCode({
+  
+  # Priors for detection probabilities (on probability scale)
+  for (h in 1:n_hydrophones) {
+    detection_prob[h] ~ dbeta(1, 1)  # On (0,1)
+    logit_detection_intercept[h] <- logit(detection_prob[h])  # Transform to logit scale
+  }
+  
+# Priors for transition coefficients
+leave_coef_wind       ~ dnorm(0, sd = 2)
+leave_coef_waves      ~ dnorm(0, sd = 2)
+leave_coef_pressure   ~ dnorm(0, sd = 2)
+leave_coef_temp       ~ dnorm(0, sd = 2)
+leave_coef_salinity   ~ dnorm(0, sd = 2)
+leave_coef_turbidity  ~ dnorm(0, sd = 2)
+
+return_coef_wind       ~ dnorm(0, sd = 2)
+return_coef_waves      ~ dnorm(0, sd = 2)
+return_coef_pressure   ~ dnorm(0, sd = 2)
+return_coef_temp       ~ dnorm(0, sd = 2)
+return_coef_salinity   ~ dnorm(0, sd = 2)
+return_coef_turbidity  ~ dnorm(0, sd = 2)
+
+# Informative priors for detection slope terms (from sync-tag model)
+b_wind_detect   ~ dnorm(b_wind_sync_mu, sd = b_wind_sync_sigma)
+b_waves_detect  ~ dnorm(b_waves_sync_mu, sd = b_waves_sync_sigma)
+b_noise_detect  ~ dnorm(b_noise_sync_mu, sd = b_noise_sync_sigma)
+b_tilt_detect   ~ dnorm(b_tilt_sync_mu, sd = b_tilt_sync_sigma)
+
+  # Likelihood
+ for (shark in 1:n_sharks) {
+    for (t in 2:n_timesteps) {
+      logit_leave_prob[shark, t] <- 
+        leave_coef_wind      * wind[t] +
+        leave_coef_waves     * waves[t] +
+        leave_coef_pressure  * pressure[t] +
+        leave_coef_temp      * temp[t] +
+        leave_coef_salinity  * salinity[t] +
+        leave_coef_turbidity * turbidity[t]
+      
+      leave_prob[shark, t] <- ilogit(logit_leave_prob[shark, t])
+      stay_prob[shark, t]  <- 1 - leave_prob[shark, t]
+      
+      logit_return_prob[shark, t] <-
+        return_coef_wind      * wind[t] +
+        return_coef_waves     * waves[t] +
+        return_coef_pressure  * pressure[t] +
+        return_coef_temp      * temp[t] +
+        return_coef_salinity  * salinity[t] +
+        return_coef_turbidity * turbidity[t]
+      
+      return_prob[shark, t] <- ilogit(logit_return_prob[shark, t])
+      
+      # Latent state
+      shark_positions[shark, t] ~ dbern(
+        shark_positions[shark, t - 1] * stay_prob[shark, t] +
+        (1 - shark_positions[shark, t - 1]) * return_prob[shark, t]
+      )
+
+      # Observation model (logit link)
+      for (h in 1:n_hydrophones) {
+        logit_p_detect[shark, h, t] <- logit_detection_intercept[h] +
+          b_wind_detect   * wind[t] +
+          b_waves_detect  * waves[t] +
+          b_noise_detect  * noise[t] +
+          b_tilt_detect   * tilt[t]
+        
+        p_detect[shark, h, t] <- ilogit(logit_p_detect[shark, h, t])
+
+        detections[shark, h, t] ~ dbern(
+          shark_positions[shark, t] * p_detect[shark, h, t]
+        )
+      }
+    }
+  }
+})
+
+# Constants
+constants <- list(
+  n_sharks = n_sharks,
+  n_hydrophones = n_hydrophones,
+  n_timesteps = time_steps,
+  
+  # these values were estimated by the sync tag model
+  b_noise_sync_mu = b_noise_sync_mu,
+  b_noise_sync_sigma = b_noise_sync_sigma,
+  b_tilt_sync_mu = b_tilt_sync_mu,
+  b_tilt_sync_sigma = b_tilt_sync_sigma,
+  b_wind_sync_mu = b_wind_sync_mu,
+  b_wind_sync_sigma = b_wind_sync_sigma,
+  b_waves_sync_mu = b_waves_sync_mu,
+  b_waves_sync_sigma = b_waves_sync_sigma
+)
+
+inits <- list(
+  shark_positions = shark_positions,
+  detection_prob = rep(0.05, n_hydrophones),
+  leave_coef_wind = 0,
+  leave_coef_waves = 0,
+  leave_coef_pressure = 0,
+  leave_coef_temp = 0,
+  leave_coef_salinity = 0,
+  leave_coef_turbidity = 0,
+  return_coef_wind = 0,
+  return_coef_waves = 0,
+  return_coef_pressure = 0,
+  return_coef_temp = 0,
+  return_coef_salinity = 0,
+  return_coef_turbidity = 0,
+  b_wind_detect = constants$b_wind_sync_mu,
+  b_waves_detect = constants$b_waves_sync_mu, 
+  b_noise_detect = constants$b_noise_sync_mu,
+  b_tilt_detect = constants$b_tilt_sync_mu
+)
+
+
+# Run MCMC
+mcmc.out <- nimbleMCMC(
+  code = code,
+  constants = constants,
+  data = nim_data,
+  inits = inits,
+  monitors = c(
+  "detection_prob", "leave_prob", "return_prob", "leave_coef_wind", "leave_coef_waves", "leave_coef_pressure", "leave_coef_temp", "leave_coef_salinity", "leave_coef_turbidity", "return_coef_wind", "return_coef_waves", "return_coef_pressure", "return_coef_temp","return_coef_salinity", "return_coef_turbidity", "b_wind_detect", "b_waves_detect", "b_noise_detect", "b_tilt_detect"),
+  niter = 10000, nburnin = 1000, thin = 10,
+  nchains = 3, summary = TRUE, samplesAsCodaMCMC = TRUE
+)
+
+saveRDS(mcmc.out, file = "results/state-space4/state-space4-niter10000-chains3")
+```
+
+leave coefficients effect size plot
+```{r}
+mcmc.out <- readRDS("results/state-space4/state-space4-niter10000-chains3")
+
+# Combine MCMC samples from both chains
+samples_matrix <- do.call(rbind, mcmc.out$samples)
+
+# Extract stay coefficients
+leave_samples <- samples_matrix[, grep("^leave_coef_", colnames(samples_matrix), value = TRUE)]
+
+# Define a named vector mapping stay_coef names to covariate labels
+covariate_labels <- c(
+  leave_coef_wind      = "Wind Speed",
+  leave_coef_waves     = "Wave Height",
+  leave_coef_pressure  = "Barometric Pressure",
+  leave_coef_temp      = "Temperature",
+  leave_coef_salinity  = "Salinity",
+  leave_coef_turbidity = "Turbidity"
+)
+
+# Convert to long format
+leave_long <- as.data.frame(leave_samples) %>%
+  pivot_longer(cols = everything(), names_to = "Parameter", values_to = "Estimate") %>%
+  mutate(
+    Parameter = recode(Parameter, !!!covariate_labels)
+  )
+
+# Order parameters by mean effect size
+leave_long <- leave_long %>%
+  group_by(Parameter) %>%
+  mutate(Mean_Effect = mean(Estimate)) %>%
+  ungroup() %>%
+  mutate(Parameter = fct_reorder(Parameter, Mean_Effect, .desc = TRUE))
+
+# Define fill colors for positive vs negative effects
+colors <- c("Negative" = "#F6C6AD", "Positive" = "#83CBEB")
+
+# Create the ridgeline effect size plot
+ggplot(leave_long, aes(x = Estimate, y = Parameter, fill = after_stat(x) > 0)) +
+  geom_density_ridges_gradient(
+    scale = 1,
+    alpha = 0.7,
+    color = "black",
+    aes(fill = factor(after_stat(x) > 0, levels = c(FALSE, TRUE), labels = c("Negative", "Positive")))
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+  scale_fill_manual(values = colors) +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "none") +
+  labs(
+    x = "Posterior Slope Parameter Estimate (Leave Probability)",
+    y = "Environmental Covariate",
+    title = "Effect Size Plot: Probability of Leaving"
+  )
+```
+return coefficients effect size plot
+```{r}
+mcmc.out <- readRDS("results/state-space4/state-space4-niter10000-chains3")
+
+# Combine MCMC samples from both chains
+samples_matrix <- do.call(rbind, mcmc.out$samples)
+
+# Extract stay coefficients
+return_samples <- samples_matrix[, grep("^return_coef_", colnames(samples_matrix), value = TRUE)]
+
+
+# Define a named vector mapping stay_coef names to covariate labels
+covariate_labels <- c(
+  return_coef_wind      = "Wind Speed",
+  return_coef_waves     = "Wave Height",
+  return_coef_pressure  = "Barometric Pressure",
+  return_coef_temp      = "Temperature",
+  return_coef_salinity  = "Salinity",
+  return_coef_turbidity = "Turbidity"
+)
+
+# Convert to long format
+return_long <- as.data.frame(return_samples) %>%
+  pivot_longer(cols = everything(), names_to = "Parameter", values_to = "Estimate") %>%
+  mutate(
+    Parameter = recode(Parameter, !!!covariate_labels)
+  )
+
+# Order parameters by mean effect size
+return_long <- return_long %>%
+  group_by(Parameter) %>%
+  mutate(Mean_Effect = mean(Estimate)) %>%
+  ungroup() %>%
+  mutate(Parameter = fct_reorder(Parameter, Mean_Effect, .desc = TRUE))
+
+# Define fill colors for positive vs negative effects
+colors <- c("Negative" = "#F6C6AD", "Positive" = "#83CBEB")
+
+# Create the ridgeline effect size plot
+ggplot(return_long, aes(x = Estimate, y = Parameter, fill = after_stat(x) > 0)) +
+  geom_density_ridges_gradient(
+    scale = 1,
+    alpha = 0.7,
+    color = "black",
+    aes(fill = factor(after_stat(x) > 0, levels = c(FALSE, TRUE), labels = c("Negative", "Positive")))
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black") +
+  scale_fill_manual(values = colors) +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "none") +
+  labs(
+    x = "Posterior Slope Parameter Estimate (Return Probability)",
+    y = "Environmental Covariate",
+    title = "Effect Size Plot: Probability of Return"
+  )
+
+```
+
+

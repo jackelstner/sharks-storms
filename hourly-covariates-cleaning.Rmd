@@ -1,0 +1,904 @@
+---
+title: "Hourly Covariates Data Cleaning"
+author: "Jack Elstner"
+date: "2025-01-31"
+output: pdf_document
+---
+
+Here, I clean, organize, and format all hourly covariate data that is used for this project. This includes environmental covariates (which will be used in the shark state-space model) and array performance covariates (which will be used in the array performance model). This script will produce a csv of cleaned hourly covariate data for the following variables:
+
+Environmental Covariates
+1) Wind - Peak Velocity, Peak Direction, Average Velocity, Average Direction (CDIP 073 SIO Pier)
+2) Significant Wave Height (CDIP Buoy 201 - Scripps Nearshore)
+3) Sea Surface Temperature (CDIP Buoy 201 - Scripps Nearshore)
+4) Barometric Pressure (NOAA NDBC Station LJAC-1 -Scripps Pier)
+5) Nearshore Turbidity (Los Penasquitos Lagoon Foundation - Northwest Station)
+6) Surface Salinity (Scripps Pier)
+
+Receiver Diagnostic Covariates
+1) Mean Ambient Noise
+2) Mean Receiver Tilt (expressed as an anomaly)
+3) Number of Sharks Detected Per Hour
+
+load necessary packages
+```{r}
+library(tidyverse) 
+library(lubridate)
+library(ggpubr)      
+library(here)        
+library(cowplot)  
+library(dplyr)
+library(corrplot)
+library(grid)
+library(geosphere)
+library(nimble)
+library(stringr)
+```
+
+***---------------ENVIRONMENTAL COVARIATES--------------------------------------------------***
+
+**WIND:** This code chunk reads in and cleans hourly wind data collected on the SIO Pier (CDIP Station 073). Measurements are first rounded to the closest hour. If an hour is missing measurements, that hour is assigned to the next set of measurements.
+```{r}
+# Process August data
+august.wind <- read_csv(here("data/raw-data/raw-environmental-data", 
+                             "cdip-073-SIO-pier-august-wind.csv")) %>%
+  mutate(TimeUTC = ymd_hm(TimeUTC, tz = "UTC"),
+         TimePST = with_tz(TimeUTC, "America/Los_Angeles"),
+         TimePST.rounded = ceiling_date(TimePST, unit = "hour")) %>%
+  separate(PeakVelocity, into = c("Peak_Velocity", "Peak_Direction"), sep = "/") %>%
+  separate(AverageVelocity, into = c("Average_Velocity", "Average_Direction"), sep = "/") %>%
+  filter(TimePST.rounded >= as.POSIXct("2023-08-01 00:00:00", tz = "America/Los_Angeles") &
+         TimePST.rounded <= as.POSIXct("2023-08-31 23:59:00", tz = "America/Los_Angeles"))
+
+# Process September data
+september.wind <- read_csv(here("data/raw-data/raw-environmental-data", 
+                                "cdip-073-SIO-pier-september-wind.csv")) %>%
+  mutate(TimeUTC = ymd_hm(TimeUTC, tz = "UTC"),
+         TimePST = with_tz(TimeUTC, "America/Los_Angeles"),
+         TimePST.rounded = ceiling_date(TimePST, unit = "hour")) %>%
+  separate(PeakVelocity, into = c("Peak_Velocity", "Peak_Direction"), sep = "/") %>%
+  separate(AverageVelocity, into = c("Average_Velocity", "Average_Direction"), sep = "/") %>%
+  filter(TimePST.rounded >= as.POSIXct("2023-09-01 00:00:00", tz = "America/Los_Angeles") &
+         TimePST.rounded <= as.POSIXct("2023-09-30 23:59:00", tz = "America/Los_Angeles"))
+
+# Combine August and September, and restrict to the overall date range
+aug.sept.wind <- bind_rows(august.wind, september.wind) %>%
+  filter(TimePST.rounded >= as.POSIXct("2023-08-01 00:00:00", tz = "America/Los_Angeles") &
+         TimePST.rounded <= as.POSIXct("2023-09-10 00:00:00", tz = "America/Los_Angeles"))
+
+# Create final wind data frame with only the needed columns
+wind <- aug.sept.wind %>%
+  select(DatePST = TimePST.rounded,
+         PeakVelocity_m.s = Peak_Velocity,
+         AverageVelocity_m.s = Average_Velocity)
+
+# Fill in missing hourly timestamps and forward-fill NA values
+wind.storm.final <- wind %>%
+  complete(DatePST = seq(min(DatePST), max(DatePST), by = "hour")) %>%
+  arrange(DatePST) %>%
+  fill(PeakVelocity_m.s, AverageVelocity_m.s, .direction = "up")
+```
+wind rose
+```{r}
+library(dplyr)
+library(openair)
+
+start.date <- as.POSIXct("2023-08-20 00:00:00", tz = "America/Los_Angeles")
+end.date   <- as.POSIXct("2023-08-21 08:00:00", tz = "America/Los_Angeles")
+
+august.wind.plot.clean <- august.wind %>%
+  filter(TimePST >= start.date, TimePST <= end.date) %>%
+  transmute(
+    date = as.POSIXct(TimePST, tz = "America/Los_Angeles"),
+    wd   = as.numeric(Peak_Direction),     # replace with your direction column
+    ws   = as.numeric(Peak_Velocity)       # replace with your speed column
+  ) %>%
+  # keep valid rows only
+  filter(!is.na(date), !is.na(wd), !is.na(ws)) %>%
+  mutate(
+    wd = (wd %% 360),                      # force into [0, 360)
+    ws = ifelse(ws < 0, NA_real_, ws)      # drop negative speeds just in case
+  )
+
+storm_max_df <- august.wind.plot.clean %>%
+  select(date, wd, ws) %>%          # keep only what openair needs
+  { `colnames<-`(., make.unique(names(.))) } %>% 
+  mutate(
+    wd = as.numeric(wd) %% 360,
+    ws = as.numeric(ws)
+  ) %>%
+  filter(!is.na(date), !is.na(wd), !is.na(ws), ws >= 0)
+
+storm_max_df <- as.data.frame(storm_max_df)
+
+
+library(dplyr)
+library(ggplot2)
+
+sector_width <- 15  # degrees
+gg_df <- storm_max_df %>%
+  mutate(sector = floor((wd %% 360) / sector_width) * sector_width) %>%
+  group_by(sector) %>%
+  summarise(ws_max = max(ws, na.rm = TRUE), .groups = "drop")
+
+
+ggplot(gg_df, aes(x = sector, y = ws_max)) +
+  geom_col(width = sector_width) +
+  coord_polar(start = 0) +  # <-- rotate so North is up
+  scale_x_continuous(
+    limits = c(0, 360),
+    breaks = seq(0, 330, by = 30)
+  ) +
+  labs(
+    x = NULL,
+    y = "Max wind speed (m/s)",
+    title = "Maximum Wind Speed by Direction (15° sectors)"
+  ) +
+  theme_minimal()
+
+
+```
+
+**SEA SURFACE TEMPERATURE & WAVES (CDIP Buoy 201):** This code chunk reads in and cleans records of significant wave height and sea surface temperature collected at CDIP Buoy 201, which is located west of the SIO Pier. I believe this buoy is representative of regional temperature and swell patterns, but also representative of the nearshore conditions of our study site. The final data frame includes only measurements recorded on the hour (e.g., Minute = 0). Note that the raw data file being read in was formatted in excel prior to this analysis. 
+```{r}
+# read in all historic data from cdip 201 (2013-2023)
+cdip201.raw <- read.csv(here("data/raw-data/raw-environmental-data", "cdip-201-swell-sst-all-time-cleaned.csv"))
+
+# first, make new column that puts date into "yyyy-mm-dd hh:mm:ss" format
+cdip201.raw$DateUTC <- with(cdip201.raw, sprintf('%04d-%02d-%02d %02d:%02d:00', Year, Month, Day, HourUTC, Minute))
+
+# convert the newly created DateUTC variable to a POSIX object
+cdip201.raw$DateUTC <- strptime(cdip201.raw$DateUTC, format = "%Y-%m-%d %H:%M:%S")
+
+# change this new date-time column from UTC to PST and save as new column
+cdip201.raw$DateUTC <- as.POSIXct(cdip201.raw$DateUTC, format="%Y-%m-%d %H:%M:%S", tz = "UTC")
+cdip201.raw$DatePST <- with_tz(cdip201.raw$DateUTC, tzone = "America/Los_Angeles")
+
+# filter data frame to only include measurements recorded on the hour
+cdip201.clean <- cdip201.raw %>%
+  filter(Minute == 0)
+
+# Specify the date range
+start.date <- as.POSIXct("2023-08-01 00:00:00")
+end.date <- as.POSIXct("2023-09-10 00:00:00")
+
+cdip201.final <- cdip201.clean %>%
+  filter(DatePST >= start.date & DatePST <= end.date)
+
+cdip201.storm.final <- data.frame(
+  DatePST = cdip201.final$DatePST,
+  SigWaveHeight_m = cdip201.final$SignificantWaveHeight_m,
+  SST_C = cdip201.final$SST_C
+)
+```
+
+**DEL MAR BUOY WAVES** Significant wave height (m) from Del Mar Inshore Buoy (CDIP 153)
+```{r}
+cdip153.raw <- read.csv(here("data/raw-data/raw-environmental-data", "cdip-153-swell-july-sep-raw.csv"))
+
+# Specify the date range
+start.date <- as.POSIXct("2023-08-01 00:00:00")
+end.date <- as.POSIXct("2023-09-10 00:00:00")
+
+cdip153.clean <- cdip153.raw %>%
+  # first clean the string (you already have this)
+  mutate(
+    DateUTC = str_replace_all(DateUTC, "T", " "),
+    DateUTC = str_remove(DateUTC, "Z$")
+  ) %>%
+  # now parse into POSIXct (UTC) and convert to Pacific time
+  mutate(
+    DateUTC = ymd_hms(DateUTC, tz = "UTC"),
+    DatePST = with_tz(DateUTC, tzone = "America/Los_Angeles")
+  )
+
+
+cdip153.hourly <- cdip153.clean %>%
+  filter(
+    minute(DatePST) == 00,
+    second(DatePST) == 00
+  )
+
+# Specify the date range
+start.date <- as.POSIXct("2023-08-01 00:00:00")
+end.date <- as.POSIXct("2023-09-10 00:00:00")
+
+cdip153.final <- cdip153.hourly %>%
+  filter(DatePST >= start.date & DatePST <= end.date)
+
+
+ggplot(cdip153.final, aes(x = as.POSIXct(DatePST), y = as.numeric(SignificantWaveHeight_m))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-19 12:00:00"), 
+                xmax = as.POSIXct("2023-08-21 12:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "C) Significant Wave Height (Del Mar Inshore (CDIP 153)",
+       x = "Date",
+       y = "Wave Height (m") +
+  theme_minimal()
+```
+
+
+**BAROMETRIC PRESSURE:** This code chunk reads in and cleans barometric pressure records collected on the SIO Pier (NOAA NDBC Station LJAC-1). The final cleaned data represents hourly barometric pressure means (several records are collected per hour at this station). 
+```{r}
+# Read in raw barometric pressure data and clean
+barometric.storm.final <- read.table(
+  here("data/raw-data/raw-environmental-data", "noaa-ndbc-ljac1-2023-all.txt"),
+  header = FALSE
+) %>%
+  # Select and rename columns, and create date-time variables
+  transmute(
+    Year    = V1,
+    Month   = V2,
+    Day     = V3,
+    HourUTC = V4,
+    Minute  = V5,
+    SLP_hPa = V13,
+    # Create a UTC datetime from the components
+    DateUTC = as.POSIXct(sprintf("%04d-%02d-%02d %02d:%02d:00", V1, V2, V3, V4, V5),
+                         tz = "UTC"),
+    # Convert UTC to PST (America/Los_Angeles)
+    DatePST = with_tz(DateUTC, tzone = "America/Los_Angeles")
+  ) %>%
+  # Filter for the date range and valid SLP_hPa measurements
+  filter(
+    DatePST >= as.POSIXct("2023-08-01 00:00:00", tz = "America/Los_Angeles"),
+    DatePST <= as.POSIXct("2023-09-10 00:00:00", tz = "America/Los_Angeles"),
+    SLP_hPa != 9999.0
+  ) %>%
+  # Aggregate to hourly means using the PST date rounded to the hour
+  mutate(hour = floor_date(DatePST, "hour")) %>%
+  group_by(hour) %>%
+  summarise(SLP_hPa_mean = round(mean(SLP_hPa, na.rm = TRUE), 1), .groups = "drop")
+```
+
+**LOS PENASQUITOS SALINITY & TURBIDITY:** This code chunk reads in and cleans records of salinity and turbidity collected at the mouth of the Los Penasquitos Lagoon at the Northwest Station (LPLNW). I obtained QAQC'd data from Justin McCullough
+on 1/31/2025. Note that in the raw data file, all dates are in PST and have not been adjusted for daylight savings time. 
+```{r}
+# read in raw LPLNW data
+lplnw.raw <- read.csv(here("data/raw-data/raw-environmental-data", "lplnw-turbidity-salinity-formatted.csv"))
+
+# ensure correct date format
+lplnw.raw$DatePST <- mdy_hm(lplnw.raw$DatePST)
+lplnw.raw$DatePST <- format(lplnw.raw$DatePST, "%Y-%m-%d %H:%M:%S")
+
+# filter data to only include storm time period
+start.date <- as.POSIXct("2023-08-01 00:00:00", tz = "America/Los_Angeles")
+end.date <- as.POSIXct("2023-09-10 00:00:00", tz = "America/Los_Angeles")
+
+lplnw.storm.final <- lplnw.raw %>%
+  # First, convert DatePST to a proper date-time
+  mutate(DatePST = as.POSIXct(DatePST, format = "%Y-%m-%d %H:%M:%S", tz = "America/Los_Angeles")) %>%
+  # Filter to keep only records within your desired time range
+  filter(DatePST >= start.date, DatePST <= end.date) %>%
+  # Floor the timestamp to the nearest hour
+  mutate(hour = floor_date(DatePST, unit = "hour")) %>%
+  # Group by the floored hour and calculate means
+  group_by(hour) %>%
+  summarise(
+    mean_salinity = mean(Salinity_PSU, na.rm = TRUE),
+    mean_turbidity = mean(Turbidity_FNU, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+lplnw.storm.final <- lplnw.storm.final %>%
+  rename(
+    DatePST = hour,
+    LPL_Salinity_PSU = mean_salinity,
+    LPL_Turbidity_FNU = mean_turbidity
+  )
+```
+
+**SIO PIER SALINITY:** This code chunk reads in and cleans records of surface salinity collected at the end of the SIO Pier. Source: https://data.caloos.org/#metadata/120738/station/14/sensor/data?bin=all&selected_dataset=1127448
+```{r}
+# read in raw Pier salinity data
+salinity.raw <- read.csv(here("data/raw-data/raw-environmental-data", "scripps-pier-SCOOS-salinity.csv"))
+
+# remove first row of the data frame (contains time zone information)
+salinity.raw <- salinity.raw[-1, ]
+
+# remove column containing quality control scores
+salinity.raw <- salinity.raw[ , -3]
+
+# remove unwanted characters from date string
+salinity.raw$time <- gsub("T", " ", salinity.raw$time) # Replace the "T" with a space
+salinity.raw$time <- gsub("Z", "", salinity.raw$time) # Remove the "Z"
+
+# re-name time column
+salinity.raw <- salinity.raw %>%
+  rename(
+    DateUTC = time,
+    SIO_Pier_Salinity_PSS = sea_water_practical_salinity_ctd
+  )
+
+# Convert the DateUTC character string to a POSIXct date-time object
+salinity.raw$DateUTC <- as.POSIXct(salinity.raw$DateUTC, format="%Y-%m-%d%H:%M:%S", tz="UTC")
+
+# make a new variable of DatePST
+salinity.raw$DatePST <- with_tz(salinity.raw$DateUTC, tzone = "America/Los_Angeles", format="%Y-%m-%d%H:%M:%S")
+
+
+# filter data to only include storm time period
+start.date <- as.POSIXct("2023-08-01 00:00:00", tz = "America/Los_Angeles")
+end.date <- as.POSIXct("2023-09-10 01:00:00", tz = "America/Los_Angeles")
+
+salinity.storm <- salinity.raw %>%
+  filter(DatePST >= start.date & DatePST <= end.date)
+
+# there are 4-5 records of extremely low salinity measurements on 8/11/23 and 9/8/2023
+# remove these
+salinity.storm <- subset(salinity.storm, SIO_Pier_Salinity_PSS >= 30)
+
+hourly_salinity <- salinity.storm %>%
+  # Create a new column 'hour' rounding down to the nearest hour
+  mutate(hour = floor_date(DatePST, unit = "hour")) %>%
+  # Group the data by the new 'hour' column
+  group_by(hour) %>%
+  # Calculate the mean salinity for each hour, ignoring NA values
+  summarize(mean_salinity = mean(SIO_Pier_Salinity_PSS, na.rm = TRUE))
+
+SIO.salinity.storm.final <- hourly_salinity %>%
+  rename(
+    DatePST = hour,
+    SIO_Pier_Salinity_PSS = mean_salinity
+  )
+```
+
+***-----------ARRAY PERFORMANCE COVARIATES--------------------------------------------------***
+
+**AMBIENT NOISE, RECEIVER TILT, & TOTAL PINGS:** This code chunk reads in and cleans records of ambient noise, receiver tilt, and total pings recorded on the 20 Tx acoustic receivers we had deployed during the storm.
+```{r}
+diag.raw <- read.csv(here("data/raw-data/", "storm-tx-metadata.csv"))
+
+# ensure date format is being read in correctly and convert from utc to pst
+diag.raw$DateUTC <- as.POSIXct(diag.raw$DateUTC, format = "%m/%d/%y %H:%M", tz = "UTC")
+diag.raw$DatePST <- with_tz(diag.raw$DateUTC, tzone = "America/Los_Angeles")
+
+# Specify the date range
+start.date <- as.POSIXct("2023-08-01 00:00:00")
+end.date <- as.POSIXct("2023-09-10 00:00:00")
+
+diag.storm <- diag.raw %>%
+  filter(DatePST >= start.date & DatePST <= end.date)
+
+hourly_noise <- diag.storm %>%
+  # Create a new column that floors the time to the nearest hour
+  mutate(hour = floor_date(DatePST, unit = "hour")) %>%
+  # Group the data by the new hour column
+  group_by(hour) %>%
+  # Calculate the mean of NoiseMean_mV for each group
+  summarise(mean_noise = mean(NoiseMean_mV, na.rm = TRUE))
+
+# tilt 
+hourly.tilt <- diag.storm %>%
+  group_by(DatePST) %>%
+  summarise(avg_tilt = mean(Tilt_deg, na.rm = TRUE))
+
+# total pings detected in array per hour
+hourly.total.pings <- diag.storm %>%
+  group_by(DatePST) %>%
+  summarise(sum_pings = mean(PPM_Pings, na.rm = TRUE))
+
+# total pings detected in array per hour
+hourly.total.detect <- diag.storm %>%
+  group_by(DatePST) %>%
+  summarise(sum_detect = sum(PPM_Detections, na.rm = TRUE))
+
+
+ggplot(hourly_noise, aes(x = as.POSIXct(hour), y = as.numeric(mean_noise))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-19 12:00:00"), 
+                xmax = as.POSIXct("2023-08-21 12:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "I) Total Pings",
+       x = "Date",
+       y = "Total Pings") +
+  theme_minimal()
+
+
+
+```
+
+**SHARKS DETECTED PER HOUR** This code reads in cleaned shark acoustic detection data and calculates the number of sharks detected within the array per hour. 
+```{r}
+# read in cleaned storm-shark detection data
+stormsharks <- read.csv(here("data/clean-data", "storm-shark-detections-clean.csv"))
+# previously, DatePST values that fell exactly at midnight (e.g. 00:00:00) removed the time component
+# this removal of the time component caused issues when trying to convert to POSIXct - this fix worked
+# Ensure all rows in the DatePST column have a time component and convert to POSIXct
+stormsharks$DatePST <- as.POSIXct(
+  ifelse(nchar(stormsharks$DatePST) == 10, 
+         paste0(stormsharks$DatePST, " 00:00:00"), 
+         stormsharks$DatePST),
+  format = "%Y-%m-%d %H:%M:%S"
+)
+
+hourly.presence <- stormsharks %>%
+  mutate(hour = floor_date(DatePST, "hour")) %>%
+  distinct(shark, hour) %>%
+  mutate(presence = factor(1))  # Convert presence to a factor
+
+# sharks per hour plot
+sharks.per.hour <- hourly.presence %>%
+  group_by(hour) %>%
+  summarize(unique_sharks = n_distinct(shark))  # Count unique sharks per hour
+```
+
+**COVARIATE PLOTTING** This code chunk saves all environmental and performance covariates that will be used in this project to a final csv file. I also make time series plots for each variable individually, as well as an 8-panel plot showing all covariates together. Lastly, I perform a quick correlation analysis to check for possibly collinearity between environmental covariates and array performance covariates. 
+```{r}
+# make final environmental covariate data frame
+covariates.final <- data.frame(
+  DatePST = wind.storm.final$DatePST,
+  PeakWind_m.s = wind.storm.final$PeakVelocity_m.s,
+  PeakWind_km_hr = as.numeric(wind.storm.final$PeakVelocity_m.s)*(3.6),
+  SigWaveHeight_m = cdip201.storm.final$SigWaveHeight_m,
+  SigWaveHeight_DM_m = cdip153.final$SignificantWaveHeight_m,
+  SST_C = cdip201.storm.final$SST_C,
+  Barometric_hPa = barometric.storm.final$SLP_hPa_mean,
+  Turbidity_FNU = lplnw.storm.final$LPL_Turbidity_FNU,
+  Salinity_PSS_SIO = SIO.salinity.storm.final$SIO_Pier_Salinity_PSS,
+  Salinity_PSU_LPL = lplnw.storm.final$LPL_Salinity_PSU,
+  AmbientNoise_mV = hourly_noise$mean_noise,
+  Tilt_deg = hourly.tilt$avg_tilt,
+  Total_Pings = hourly.total.pings$sum_pings,
+  Sharks_Detected = sharks.per.hour$unique_sharks
+)
+
+
+# save final env covariates as a csv
+write.csv(covariates.final, here("data/clean-data", "hourly-covariates-01August-10September-clean.csv"), row.names = FALSE)
+
+# barometric pressure plot
+barometric.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(Barometric_hPa))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Barometric Pressure",
+       x = "Date",
+       y = "Sea Level Pressure (hPa)") +
+  theme_minimal()  +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+
+ggsave(here("figures/covariates", "barometric-pressure-timeseries.png"), plot = barometric.plot, width = 10, height = 6, bg = "white")
+
+# peak wind speed plot
+wind.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(PeakWind_km_hr))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Peak Wind Speed",
+       x = "Date",
+       y = "Wind Speed (km/hr)") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "wind-timeseries.png"), plot = wind.plot, width = 10, height = 6, bg = "white")
+
+# wave height plot
+waves.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(SigWaveHeight_DM_m))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Significant Wave Height",
+       x = "Date",
+       y = "Wave Height (m)") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "waves-timeseries.png"), plot = waves.plot, width = 10, height = 6, bg = "white")
+
+temp.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(SST_C))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Sea Surface Temperature",
+       x = "Date",
+       y = "Temperature (°C)") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "SST-timeseries.png"), plot = temp.plot, width = 10, height = 6, bg = "white")
+
+# salinity plots
+salinity.plot.pier <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(Salinity_PSS_SIO))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Surface Salinity - SIO Pier",
+       x = "Date",
+       y = "Salinity (PSS)") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "salinity-timeseries-SIO.png"), plot = salinity.plot.pier, width = 10, height = 6, bg = "white")
+
+salinity.plot.lpl <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(Salinity_PSU_LPL))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Salinity",
+       x = "Date",
+       y = "Salinity (PSU)") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "salinity-timeseries-LPL.png"), plot = salinity.plot.lpl, width = 10, height = 6, bg = "white")
+
+
+# turbidity plot
+turbidity.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(Turbidity_FNU))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Turbidity",
+       x = "Date",
+       y = "Turbidity (FNU)") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "turbidity-timeseries.png"), plot = turbidity.plot, width = 10, height = 6, bg = "white")
+
+# ambient noise plot
+noise.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(AmbientNoise_mV))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Ambient Noise",
+       x = "Date",
+       y = "Ambient Noise (mV)") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "ambient-noise-timeseries.png"), plot = noise.plot, width = 10, height = 6, bg = "white")
+
+# receiver tilt plot
+tilt.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(Tilt_deg))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Receiver Tilt",
+       x = "Date",
+       y = "Tilt (deg)") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "tilt-timeseries.png"), plot = tilt.plot, width = 10, height = 6, bg = "white")
+
+
+# total hourly pings plot
+ping.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(Total_Pings))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "Total Pings",
+       x = "Date",
+       y = "Total Pings") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "ping-timeseries.png"), plot = ping.plot, width = 10, height = 6, bg = "white")
+
+
+# sharks detected plot
+sharks.plot <- ggplot(covariates.final, aes(x = as.POSIXct(DatePST), y = as.numeric(Sharks_Detected))) +
+  geom_rect(aes(xmin = as.POSIXct("2023-08-20 08:00:00"), 
+                xmax = as.POSIXct("2023-08-21 08:00:00"), 
+                ymin = -Inf, ymax = Inf),
+            fill = "lightgray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "J) Sharks Detected",
+       x = "Date",
+       y = "Sharks Detected Per Hour") +
+  theme_minimal() +
+  theme(
+    axis.line.x = element_line(color = "black", linewidth = 0.5),
+    axis.line.y = element_line(color = "black", linewidth = 0.5),
+    panel.border = element_blank()  # make sure no gray border overrides
+  )
+
+ggsave(here("figures/covariates", "sharks-detected-timeseries.png"), plot = sharks.plot, width = 10, height = 6, bg = "white")
+
+hourly.covariates.plot <- ggarrange(barometric.plot, 
+                                 wind.plot, 
+                                 waves.plot, 
+                                 temp.plot,
+                                 salinity.plot.lpl,
+                                 turbidity.plot,
+                                 noise.plot,
+                                 tilt.plot)
+
+ggsave(here("figures/covariates", "hourly-covariates-all-plot.png"), plot = hourly.covariates.plot, width = 10, height = 6, bg = "white")
+
+hourly.covariates.plot
+
+```
+
+**WIND ROSE**
+```{r}
+library(dplyr)
+library(openair)
+
+start.date <- as.POSIXct("2023-08-20 80:00:00", tz = "America/Los_Angeles")
+end.date   <- as.POSIXct("2023-08-21 08:00:00", tz = "America/Los_Angeles")
+
+august.wind.plot.clean <- august.wind %>%
+  filter(TimePST >= start.date, TimePST <= end.date) %>%
+  transmute(
+    date = as.POSIXct(TimePST, tz = "America/Los_Angeles"),
+    wd   = as.numeric(Peak_Direction),     # replace with your direction column
+    ws   = as.numeric(Peak_Velocity)       # replace with your speed column
+  ) %>%
+  # keep valid rows only
+  filter(!is.na(date), !is.na(wd), !is.na(ws)) %>%
+  mutate(
+    wd = (wd %% 360),                      # force into [0, 360)
+    ws = ifelse(ws < 0, NA_real_, ws)      # drop negative speeds just in case
+  )
+
+storm_max_df <- august.wind.plot.clean %>%
+  select(date, wd, ws) %>%          # keep only what openair needs
+  { `colnames<-`(., make.unique(names(.))) } %>% 
+  mutate(
+    wd = as.numeric(wd) %% 360,
+    ws = as.numeric(ws)
+  ) %>%
+  filter(!is.na(date), !is.na(wd), !is.na(ws), ws >= 0)
+
+storm_max_df <- as.data.frame(storm_max_df)
+
+# convert speed to km per hour
+storm_max_df$ws_km_hr <- storm_max_df$ws*(3.6)
+
+library(dplyr)
+library(ggplot2)
+
+sector_width <- 15  # degrees
+gg_df <- storm_max_df %>%
+  mutate(sector = floor((wd %% 360) / sector_width) * sector_width) %>%
+  group_by(sector) %>%
+  summarise(ws_max = max(ws, na.rm = TRUE), .groups = "drop")
+
+
+wind.rose <- ggplot(gg_df, aes(x = sector, y = ws_max)) +
+  geom_col(width = sector_width) +
+  coord_polar(start = 0) +  # <-- rotate so North is up
+  scale_x_continuous(
+    limits = c(0, 360),
+    breaks = seq(0, 330, by = 30)
+  ) +
+  labs(
+    x = NULL,
+    y = "Max Wind Speed (km/hr)",
+    title = "Maximum Wind Speed by Direction (15° sectors)"
+  ) +
+  theme_minimal()
+
+ggsave(here("figures/covariates", "wind-rose.png"), plot = wind.rose, width = 6, height = 6, bg = "white")
+```
+
+
+Calculate correlation between each environmental covariate and store in a correlation matrix. Illustrate relationships in a correlation matrix plot. 
+```{r}
+env.dat <- data.frame(
+  Pressure = barometric.storm.final$SLP_hPa_mean,
+  Wind = as.numeric(wind.storm.final$PeakVelocity_m.s),
+  Waves = cdip201.storm.final$SigWaveHeight_m,
+  Temperature = cdip201.storm.final$SST_C,
+  Salinity = SIO.salinity.storm.final$SIO_Pier_Salinity_PSS,
+  Turbidity = lplnw.storm.final$LPL_Turbidity_FNU,
+  Noise = hourly_noise$mean_noise
+)
+
+cor_matrix <- cor(env.dat)
+
+corrplot(cor_matrix, method = "circle")
+
+# Open a PNG device
+png(filename = here("figures/covariates", "env-covariates-correlation-matrix.png"), 
+    width = 10, height = 6, units = "in", res = 300, bg = "white")
+
+# Draw the corrplot directly on the device
+corrplot(cor_matrix, method = "circle")
+
+# Close the device to save the file
+dev.off()
+```
+
+Calculate correlation between wind, waves, noise, tilt, and n_sharks and store in a correlation matrix. Illustrate relationships in a correlation matrix plot.
+```{r}
+performance.dat <- data.frame(
+  Wind = as.numeric(wind.storm.final$PeakVelocity_m.s),
+  Waves = cdip201.storm.final$SigWaveHeight_m,
+  Noise = hourly_noise$mean_noise,
+  Tilt = hourly.tilt$avg_tilt,
+  N_Sharks = sharks.per.hour$unique_sharks
+)
+
+cor_matrix <- cor(performance.dat)
+
+corrplot(cor_matrix, method = "circle")
+
+# Open a PNG device
+png(filename = here("figures/covariates", "performance-covariates-correlation-matrix.png"), 
+    width = 10, height = 6, units = "in", res = 300, bg = "white")
+
+# Draw the corrplot directly on the device
+corrplot(cor_matrix, method = "circle")
+
+# Close the device to save the file
+dev.off()
+```
+
+
+
+different covariates plot
+```{r}
+hourly.covariates.plot2 <- ggarrange(barometric.plot, 
+                                 wind.plot, 
+                                 waves.plot, 
+                                 temp.plot,
+                                 salinity.plot,
+                                 turbidity.plot,
+                                 noise.plot,
+                                 tilt.plot,
+                                 nrow = 9, ncol = 1, align = "hv")
+
+
+hourly.covariates.plot2
+
+
+ggsave(here("figures/covariates", "hourly-covariates-all-plot2.png"), plot = hourly.covariates.plot, width = 10, height = 14, bg = "white")
+```
+
+Temperature Sharks Plot
+
+```{r}
+library(ggplot2)
+
+temp.sharks.plot <- ggplot(covariates.final, aes(x = DatePST)) +
+  # 1) Plot Temperature (blue) against the primary y‐axis
+  geom_line(aes(y = SST_C,   color = "Temperature"),   size = 1, alpha = 1) +
+  # 2) Plot Sharks.Detected (black) against the same y values
+  geom_line(aes(y = Sharks_Detected, color = "Sharks Detected"), size = 1, alpha = 0.6) +
+  # 3) Set up two axis labels: left = Temperature, right = Sharks Detected
+  scale_y_continuous(
+    name     = "Temperature (°C)",
+    sec.axis = sec_axis(~ ., name = "Sharks Detected Per Hour")
+  ) +
+  # 4) Assign colors: blue for Temperature, black for Sharks.Detected
+  scale_color_manual(
+    values = c(
+      "Temperature"      = "steelblue",
+      "Sharks Detected"  = "gray"
+    )
+  ) +
+  # 5) Tidy up theme: both axis titles/text black, legend at top
+  theme_minimal() +
+  theme(
+    axis.title.y.left  = element_text(color = "black", size = 12),
+    axis.text.y.left   = element_text(color = "black"),
+    axis.title.y.right = element_text(color = "black", size = 12),
+    axis.text.y.right  = element_text(color = "black"),
+    axis.title.x       = element_text(color = "black", size = 12),
+    axis.text.x        = element_text(color = "black"),
+    axis.line.x        = element_line(color = "black", linewidth = 0.6),
+    axis.line.y.left   = element_line(color = "black", linewidth = 0.6),
+    axis.line.y.right  = element_line(color = "black", linewidth = 0.6),
+    legend.position    = "right",
+    legend.title       = element_blank()
+  ) +
+  labs(x = "Date (PST)")
+
+ggsave(here("figures/covariates", "temperature-and-sharks-plot.png"), plot = temp.sharks.plot, width = 10, height = 6, bg = "white")
+```
+
+```{r}
+library(ggplot2)
+
+ggplot(cov, aes(x = DatePST)) +
+  # 1) Plot Temperature (red) against the primary y‐axis
+  geom_line(aes(y = Temperature,   color = "Temperature"),   size = 1) +
+  # 2) Plot Sharks.Detected (black) against the same y values
+  geom_line(aes(y = Sharks.Detected, color = "Sharks Detected"), size = 1, alpha = 0.2) +
+  # 3) Set up two axis labels: left = Temperature, right = Sharks Detected
+  scale_y_continuous(
+    name     = "Temperature (°C)",
+    sec.axis = sec_axis(~ ., name = "Sharks Detected")
+  ) +
+  # 4) Assign colors: red for Temperature, black for Sharks.Detected
+  scale_color_manual(
+    values = c(
+      "Temperature"     = "steelblue",
+      "Sharks Detected" = "black"
+    )
+  ) +
+  # 5) Tidy up theme: add solid black axis lines and position legend
+  theme_minimal() +
+  theme(
+    # draw primary x‐ and y‐axis lines in black
+    axis.line         = element_line(color = "black"),
+    # explicitly draw the secondary y‐axis line in black
+    axis.line.y.right = element_line(color = "black"),
+    # make sure axis titles/text remain black
+    axis.title.y.left  = element_text(color = "black", size = 12),
+    axis.text.y.left   = element_text(color = "black"),
+    axis.title.y.right = element_text(color = "black", size = 12),
+    axis.text.y.right  = element_text(color = "black"),
+    axis.title.x       = element_text(color = "black", size = 12),
+    axis.text.x        = element_text(color = "black"),
+    # move legend to top and remove legend title
+    legend.position    = "right",
+    legend.title       = element_blank(),
+    # optionally remove/minimize grid lines if you want a very clean look
+    panel.grid.major   = element_line(color = NA),
+    panel.grid.minor   = element_line(color = NA)
+  ) +
+  labs(x = "Date (PST)")
+
+
+```
+
+``

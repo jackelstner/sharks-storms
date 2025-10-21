@@ -1,0 +1,456 @@
+---
+title: "Hourly Shark Detection Plots - Tropical Storm Hilary"
+author: "Jack Elstner"
+date: "1/8/2025"
+output: pdf_document
+---
+
+In this script, I will create a series of plots to understand how shark detection patterns changed over the course of our time period of interest. This will include:
+1) An abacus plot of hourly shark detections
+2) A plot of the number of unique sharks detected per hour
+3) A box plot showing how hourly shark detections varied by size class
+
+To investigate shark presence/absense within our array over the course of the study period, I will first construct an hourly binary detection/non-detection matrix for each individual tagged shark. During noisy storm conditions, we know that detection probabilities may be reduced. Examining detection patterns on hourly intervals will help mitigate against this issue. 
+
+load necessary packages
+```{r}
+# load packages
+library(ggplot2)
+library(ggpubr)
+library(dplyr)
+library(tidyverse)
+library(here)
+library(lubridate)
+library(viridisLite)
+library(patchwork)
+```
+ 
+ data cleaning
+```{r}
+# read in cleaned storm-shark detection data
+stormsharks <- read.csv(here("data/clean-data", "storm-shark-detections-clean.csv"))
+# previously, DatePST values that fell exactly at midnight (e.g. 00:00:00) removed the time component
+# this removal of the time component caused issues when trying to convert to POSIXct - this fix worked
+# Ensure all rows in the DatePST column have a time component and convert to POSIXct
+stormsharks$DatePST <- as.POSIXct(
+  ifelse(nchar(stormsharks$DatePST) == 10, 
+         paste0(stormsharks$DatePST, " 00:00:00"), 
+         stormsharks$DatePST),
+  format = "%Y-%m-%d %H:%M:%S"
+)
+
+# ensure no DatePST values are NA after converting to POSIXct object
+any(is.na(stormsharks$DatePST))
+```
+
+hourly abacus plot and unique sharks detected per hour plot
+```{r}
+hourly.presence <- stormsharks %>%
+  mutate(hour = floor_date(DatePST, "hour")) %>%
+  distinct(shark, hour) %>%
+  mutate(presence = factor(1))  # Convert presence to a factor
+
+hourly.shark.abacus <- ggplot(hourly.presence, aes(x = hour, y = shark)) +
+  annotate("rect", xmin = as.POSIXct("2023-08-20 08:00:00"), 
+           xmax = as.POSIXct("2023-08-21 08:00:00"), 
+           ymin = -Inf, ymax = Inf, fill = "gray50", alpha = 0.2) +
+  geom_point(aes(fill = presence), color = "black", size = 2) +  # Use fill aesthetic with factor
+  scale_fill_manual(values = c("1" = "black"), guide = FALSE) +
+  labs(title = "a) Hourly Detections",
+       x = "Date",
+       y = "Shark ID") +
+  theme_minimal() +
+  scale_x_datetime(
+    date_breaks = "7 day",      
+    date_labels = "%b %d",      
+    expand = c(0, 0)
+  )
+
+ggsave(here("figures/hourly-shark-detection-plots", "hourly-shark-abacus-plot.png"), plot = hourly.shark.abacus, width = 10, height = 6, bg = "white")
+
+# sharks per hour plot
+sharks.per.hour <- hourly.presence %>%
+  group_by(hour) %>%
+  summarize(unique_sharks = n_distinct(shark))  # Count unique sharks per hour
+
+sharks.per.hour.plot <- ggplot(sharks.per.hour, aes(x = hour, y = as.integer(unique_sharks))) +
+  annotate("rect", xmin = as.POSIXct("2023-08-20 08:00:00"), 
+           xmax = as.POSIXct("2023-08-21 08:00:00"), 
+           ymin = -Inf, ymax = Inf,
+           fill = "gray", alpha = 0.5) +
+  geom_line() +
+  labs(title = "b) Unique Sharks Detected Per Hour ",
+       x = "Date",
+       y = "Unique Sharks Detected Per Hour") +
+  theme_minimal() +
+  scale_y_continuous(
+    breaks = seq(min(as.integer(sharks.per.hour$unique_sharks)), 
+                 max(as.integer(sharks.per.hour$unique_sharks)), 
+                 by = 2)
+  ) +
+  scale_x_datetime(
+    date_breaks = "7 day",      
+    date_labels = "%b %d",      
+    expand = c(0, 0)
+  ) +
+  theme(
+    axis.line = element_line(color = "black", linewidth = 0.5), # add solid black axes
+    axis.ticks = element_line(color = "black")                  # make ticks black too
+  )
+
+
+
+ggsave(here("figures/hourly-shark-detection-plots", "unique-sharks-per-hour-plot.png"), plot = sharks.per.hour.plot, width = 10, height = 6, bg = "white")
+
+
+storm.presence.plot <- ggarrange(hourly.shark.abacus, sharks.per.hour.plot, 
+                  nrow = 2,
+                  ncol = 1,
+                  align = "hv")
+
+ggsave(here("figures/hourly-shark-detection-plots", "storm-abacus-unique-sharks-plot.png"), plot = storm.presence.plot, width = 10, height = 6, bg = "white")
+```
+
+size class and sex plot
+
+```{r}
+# ---- Packages ----
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+library(stringr)
+library(viridisLite)   # for viridis palettes (scale_fill_viridis_d)
+library(patchwork)
+library(here)
+# (If you use readr::read_csv instead of base read.csv, load readr)
+
+# ---- Parameters ----
+tz_local    <- "America/Los_Angeles"
+start.date  <- ymd_hms("2023-08-15 00:00:00", tz = tz_local)
+end.date    <- ymd_hms("2023-08-27 01:00:00", tz = tz_local)
+storm.start <- ymd_hms("2023-08-20 08:00:00", tz = tz_local)
+storm.end   <- ymd_hms("2023-08-21 08:00:00", tz = tz_local)
+
+# ---- Read & normalize DatePST ----
+stormsharks <- read.csv(here("data/clean-data", "storm-shark-detections-clean.csv"))
+
+# Ensure a time component and seconds where missing, then parse as PST/PDT
+stormsharks <- stormsharks %>%
+  mutate(
+    Date_str = trimws(as.character(DatePST)),
+    # pad missing hh:mm:ss
+    Date_str = case_when(
+      str_detect(Date_str, "^\\d{4}-\\d{2}-\\d{2}$") ~ paste0(Date_str, " 00:00:00"),
+      str_detect(Date_str, "^\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}$") ~ paste0(Date_str, ":00"),
+      str_detect(Date_str, "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}$") ~ paste0(Date_str, ":00"),
+      TRUE ~ Date_str
+    ),
+    DatePST = ymd_hms(Date_str, tz = tz_local, quiet = TRUE)
+  ) %>%
+  filter(!is.na(DatePST)) %>%
+  select(-Date_str)
+
+# ---- Data prep: detections -> hourly presence ----
+stormsharks.zoom <- stormsharks %>%
+  filter(DatePST >= start.date, DatePST <= end.date)
+
+hourly.presence <- stormsharks.zoom %>%
+  mutate(hour = floor_date(DatePST, "hour")) %>%
+  distinct(shark, hour)  # distinct implies presence
+
+# ---- Metadata: age cohort + sex ----
+meta <- read.csv(here("data/clean-data", "detected-sharks-summary-table.csv"))
+
+meta_tidy <- meta %>%
+  transmute(
+    shark      = SharkID,
+    storm.age  = Storm.Age,
+    age.cohort = case_when(
+      storm.age >= 1 & storm.age < 3 ~ "Year 1 & 2",
+      storm.age >= 3 & storm.age < 5 ~ "Year 3 & 4",
+      TRUE                           ~ NA_character_
+    ),
+    Sex = factor(Sex, levels = c("M","F"))
+  ) %>%
+  mutate(age.cohort = factor(age.cohort, levels = c("Year 1 & 2","Year 3 & 4")))
+
+# ---- Merge once ----
+hourly.presence.merged <- hourly.presence %>%
+  left_join(meta_tidy, by = "shark")
+
+# ---- Shared y-scale (identical for all plots) ----
+# Compute total sharks detected per hour (regardless of stratification)
+totals_per_hour <- hourly.presence %>%
+  count(hour, name = "n")
+
+shared_top   <- max(totals_per_hour$n, na.rm = TRUE)
+# Round up to an even "nice" limit; choose step size (2 works well here)
+shared_limit <- ceiling(shared_top / 2) * 2
+shared_breaks <- seq(0, shared_limit, by = 2)
+# If you prefer auto "pretty" breaks but shared, use:
+# shared_breaks <- pretty(c(0, shared_limit), n = 6)
+
+# ---- Helper: generic hourly bar plot builder ----
+plot_hourly_counts <- function(df, group_var, legend_title,
+                               palette = c(), use_viridis = TRUE,
+                               y_limit = NULL, y_breaks = NULL) {
+  group_var <- rlang::ensym(group_var)
+
+  counts <- df %>%
+    count(hour, !!group_var, name = "n")
+
+  ggplot(counts, aes(x = hour, y = n, fill = !!group_var)) +
+    geom_col(width = 3600) +
+        annotate("rect",
+             xmin = storm.start, xmax = storm.end,
+             ymin = -Inf, ymax = Inf,
+             fill = "grey50", alpha = 0.2) +
+    scale_x_datetime(date_breaks = "2 day", date_labels = "%b %d", expand = c(0, 0)) +
+    scale_y_continuous(
+      limits = c(0, y_limit),
+      breaks = y_breaks,
+      expand = expansion(mult = c(0, 0.05))
+    ) +
+    labs(x = "Date", y = "Number of Sharks Detected Per Hour", fill = legend_title) +
+    theme_classic(base_size = 14) +
+    theme(panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5)) +
+    {
+      if (use_viridis) {
+        scale_fill_viridis_d(option = "viridis", na.translate = FALSE, name = legend_title)
+      } else if (length(palette)) {
+        scale_fill_manual(values = palette, na.translate = FALSE, name = legend_title)
+      } else {
+        guides(fill = guide_legend(title = legend_title))
+      }
+    }
+}
+
+# ---- Build the two plots (with identical y-axis) ----
+age_plot <- plot_hourly_counts(
+  df           = hourly.presence.merged,
+  group_var    = age.cohort,
+  legend_title = "Age Cohort",
+  use_viridis  = TRUE,
+  y_limit      = shared_limit,
+  y_breaks     = shared_breaks
+)
+
+sex_plot <- plot_hourly_counts(
+  df           = hourly.presence.merged,
+  group_var    = Sex,
+  legend_title = "Sex",
+  palette      = c("M" = "lightblue", "F" = "pink"),
+  use_viridis  = FALSE,
+  y_limit      = shared_limit,
+  y_breaks     = shared_breaks
+)
+
+# ---- Save ----
+out_dir <- here("figures/hourly-shark-detection-plots")
+if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE)
+
+ggsave(file.path(out_dir, "age.detection.barplot.png"),
+       plot = age_plot, width = 8, height = 5, bg = "white")
+ggsave(file.path(out_dir, "sex.detection.barplot.png"),
+       plot = sex_plot, width = 8, height = 5, bg = "white")
+
+age_plot_labeled <- age_plot + ggtitle("a)")
+sex_plot_labeled <- sex_plot + ggtitle("b)")
+
+combined_plot <- age_plot_labeled / sex_plot_labeled + plot_layout(heights = c(1, 1))
+
+ggsave(file.path(out_dir, "combined_age_sex_barplots.png"),
+       plot = combined_plot, width = 10, height = 12, bg = "white")
+```
+
+
+Next, I will calculate hourly detection counts for each individual shark over the course of our study period. I will then compare these hourly detection count values across shark sex and age class. Age class represents shark age at the time of the storm's arrival
+
+```{r}
+# for each shark, calculate the number of times it was detected in the array each hour
+hourly.detection.counts <- stormsharks %>%
+  group_by(shark, hour = floor_date(DatePST, "hour")) %>%
+  summarize(hourly_detection_count = n())
+
+# read in shark metadata
+meta <- read.csv(here("data/clean-data", "detected-sharks-summary-table.csv"))
+meta$age.class <- ifelse(meta$Storm.Age > 3, "Age 3-4", "Age 1-2")
+
+# Pair down shark metadata to relevant information
+metadata <- data.frame(
+  shark = meta$SharkID,
+  sex = meta$Sex,
+  age.class = as.factor(meta$age.class)
+)
+
+# Merge hourly detection counts with shark metadata
+hourly.detection.counts <- hourly.detection.counts %>%
+  left_join(metadata, by = "shark")
+
+# Define the start and end times for the storm
+start_time <- as.POSIXct("2023-08-20 08:00:00")
+end_time <- as.POSIXct("2023-08-21 08:00:00")
+
+hourly.detection.counts <- hourly.detection.counts %>%
+  mutate(storm.class = case_when(
+    hour < start_time ~ "Before",
+    hour >= start_time & hour <= end_time ~ "During",
+    hour > end_time ~ "After"
+  ))
+
+# size class boxplot 
+ggplot(hourly.detection.counts, aes(x = storm.class, y = hourly_detection_count, fill = age.class)) +
+  geom_boxplot(outlier.shape = NA) +  # Remove outlier points for cleaner look
+  scale_x_discrete(limits = c("Before", "During", "After")) +
+  labs(title = "a) Shark Residency Patterns by Age Class",
+       x = "Storm Timeline",
+       y = "Detections per Hour",
+       fill = "Age Class") +
+  theme_classic() +  # Apply a classic theme
+  theme(
+    legend.position = "right",  # Adjust legend position
+    text = element_text(size = 12),  # Increase text size
+    plot.title = element_text(size = 16, face = "bold", hjust = 0),  # Customize title text
+    axis.title = element_text(size = 14, face = "bold")  # Customize axis labels text
+  )
+
+# sex box plots 
+ggplot(hourly.detection.counts, aes(x = storm.class, y = hourly_detection_count, fill = sex)) +
+  geom_boxplot(outlier.shape = NA) +  # Remove outlier points for cleaner look
+  scale_x_discrete(limits = c("Before", "During", "After")) +
+  scale_fill_manual(values = c("M" = "#1f78b4", "F" = "#33a02c"), labels = c("Male", "Female")) +
+  labs(title = "b) Shark Residency Patterns by Sex ",
+       x = "Storm Timeline",
+       y = "Detections per Hour",
+       fill = "Sex") +
+  theme_classic() +  # Apply a classic theme
+  theme(
+    legend.position = "right",  # Adjust legend position
+    text = element_text(size = 12),  # Increase text size
+    plot.title = element_text(size = 16, face = "bold", hjust = 0),  # Customize title text
+    axis.title = element_text(size = 14, face = "bold")  # Customize axis labels text
+  )
+```
+
+Analysis Takeaways: 
+
+The abacus plot and unique sharks/hour plot show very clear evidence for partial evacuation behavior during the storm. Analyses comparing hourly detections across size classes and sexes show far less significant results. If anything, it appears that males were more likely to reduce nursery occupancy than females, but nothing stands out. Comparisons between size classes were fairly limited by access to good size information and not much size class variability in he data that we did have. 
+
+evacuation timing analysis
+```{r}
+# ---- Packages ----
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+
+start.date <- as.POSIXct("2023-08-01 00:00:00")
+end.date <- as.POSIXct("2023-09-10 01:00:00")
+
+hourly.presence <- hourly.presence %>%
+  filter(hour >= start.date & hour <= end.date)
+
+# Assume your data frame is `hourly.presence` with:
+#   shark (chr), hour (POSIXct), presence (factor; detections only)
+
+gap_h <- 1L  # gap threshold in hours
+
+df <- hourly.presence
+
+# End of study window (to avoid falsely calling a leave at the end)
+end_window <- max(df$hour, na.rm = TRUE)
+
+# ---- Flag 3-hour-gap leave/return events by shark ----
+events <- df %>%
+  arrange(shark, hour) %>%
+  group_by(shark) %>%
+  mutate(
+    next_hour = lead(hour),
+    prev_hour = lag(hour),
+
+    # Leave = last detection before a gap > 3h
+    leave_event =
+      (is.na(next_hour) & hour <= end_window - hours(gap_h)) |
+      (!is.na(next_hour) & next_hour > hour + hours(gap_h)),
+
+    # Return = first detection after a gap > 3h
+    return_event = !is.na(prev_hour) & (hour > prev_hour + hours(gap_h))
+  ) %>%
+  ungroup()
+
+# Optional: first leave per shark
+first_leaves <- events %>%
+  filter(leave_event) %>%
+  group_by(shark) %>%
+  slice_min(hour, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# ---- Plot: detections (black), leave (red ▲), return (green ▼) ----
+ggplot(events, aes(x = hour, y = shark)) +
+    annotate("rect", xmin = as.POSIXct("2023-08-20 08:00:00"), 
+           xmax = as.POSIXct("2023-08-21 08:00:00"), 
+           ymin = -Inf, ymax = Inf, fill = "gray", alpha = 0.5) +
+  geom_point(size = 0.8, alpha = 0.8, color = "black") +
+  geom_point(
+    data = subset(events, leave_event),
+    aes(x = hour, y = shark),
+    shape = 24, size = 2.6, fill = "red", color = "red", stroke = 0.2
+  ) +
+  geom_point(
+    data = subset(events, return_event),
+    aes(x = hour, y = shark),
+    shape = 25, size = 2.6, fill = "green", color = "green", stroke = 0.2
+  ) +
+  scale_x_datetime(date_breaks = "3 days", date_labels = "%b %d") +
+  labs(
+    x = "Time",
+    y = "Shark ID",
+    title = "Hourly detections with inferred leave (▲) and return (▼) events",
+    subtitle = "Leave/Return defined by gaps > 3 hours"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.background  = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA),
+    panel.grid       = element_blank(),
+    axis.text        = element_text(color = "black"),
+    axis.title       = element_text(color = "black"),
+    plot.title       = element_text(color = "black"),
+    plot.subtitle    = element_text(color = "black")
+  )
+
+```
+calculate leave durations
+```{r}
+# --- Pair each leave with the next return and compute hours away ---
+
+library(dplyr)
+
+# 1) Extract leaves and returns
+leaves  <- events %>% filter(leave_event)  %>%
+  transmute(shark, leave_time = hour)
+
+returns <- events %>% filter(return_event) %>%
+  transmute(shark, return_time = hour)
+
+# 2) For each leave, find the *earliest* return after it (same shark)
+leave_return <- leaves %>%
+  inner_join(returns, by = "shark") %>%
+  filter(return_time > leave_time) %>%
+  group_by(shark, leave_time) %>%
+  slice_min(return_time, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(hours_gone = as.numeric(difftime(return_time, leave_time, units = "hours")))
+
+# 3) Keep also leaves with no observed return (NA hours_gone)
+leave_durations <- leaves %>%
+  left_join(leave_return, by = c("shark", "leave_time")) %>%
+  arrange(shark, leave_time)
+
+
+start.date <- as.POSIXct("2023-08-15 00:00:00")
+end.date <- as.POSIXct("2023-09-10 01:00:00")
+
+leave_durations_post_storm <- leave_durations %>%
+  filter(leave_time >= start.date & leave_time <= end.date)
+```
+
